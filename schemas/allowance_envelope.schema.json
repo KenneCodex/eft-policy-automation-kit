@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/eft-policy-automation-kit/schemas/allowance_envelope.schema.json",
+  "title": "Policy-First Automation Allowance Envelope v0.1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "envelope_id",
+    "status",
+    "review_date_utc",
+    "role_separation",
+    "emergency_stop",
+    "dimensions",
+    "allowed_destinations",
+    "required_preconditions"
+  ],
+  "properties": {
+    "envelope_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "status": {
+      "type": "string",
+      "enum": ["DRAFT_DOCUMENTATION_ONLY", "SYNTHETIC_LAB_ONLY", "APPROVED_INTERNAL"]
+    },
+    "review_date_utc": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    },
+    "policy_sources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["doc_ref", "version_or_hash"],
+        "properties": {
+          "doc_ref": {"type": "string", "minLength": 1},
+          "version_or_hash": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "role_separation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requester", "approver", "executor", "independent_verifier"],
+      "properties": {
+        "requester": {"type": "string", "minLength": 1},
+        "approver": {"type": "string", "minLength": 1},
+        "executor": {"type": "string", "minLength": 1},
+        "independent_verifier": {"type": "string", "minLength": 1}
+      }
+    },
+    "emergency_stop": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kill_switch_mechanism", "exception_escalation_owner", "max_blast_radius"],
+      "properties": {
+        "kill_switch_mechanism": {"type": "string", "minLength": 1},
+        "exception_escalation_owner": {"type": "string", "minLength": 1},
+        "max_blast_radius": {"type": "string", "minLength": 1}
+      }
+    },
+    "dimensions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "identity",
+        "interface",
+        "data_classification",
+        "destination",
+        "operation",
+        "environment",
+        "autonomy",
+        "audit_requirements"
+      ],
+      "properties": {
+        "identity": {"$ref": "#/$defs/allowance_class"},
+        "interface": {"$ref": "#/$defs/allowance_class"},
+        "data_classification": {"$ref": "#/$defs/allowance_class"},
+        "destination": {"$ref": "#/$defs/allowance_class"},
+        "operation": {"$ref": "#/$defs/allowance_class"},
+        "environment": {"$ref": "#/$defs/allowance_class"},
+        "autonomy": {"$ref": "#/$defs/allowance_class"},
+        "audit_requirements": {"$ref": "#/$defs/allowance_class"}
+      }
+    },
+    "allowed_destinations": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1}
+    },
+    "required_preconditions": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1}
+    },
+    "policy_hash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    }
+  },
+  "$defs": {
+    "allowance_class": {
+      "type": "string",
+      "enum": [
+        "explicitly_permitted",
+        "conditional",
+        "approval_required",
+        "prohibited",
+        "unknown",
+        "policy_conflict"
+      ]
+    }
+  }
+}
