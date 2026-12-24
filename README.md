@@ -31,7 +31,7 @@ Never push internal policy excerpts, hostnames, bucket names, account IDs, logs,
 When importing into an authorized internal workspace, pin by exact release tag/commit SHA and immediately detach the upstream remote so an accidental `git push` cannot leak internal edits:
 
 ```bash
-git clone --branch v0.1.0 --depth 1 <upstream-https-url>
+git clone --branch v0.2.0 --depth 1 <upstream-https-url>
 cd eft-policy-automation-kit
 git remote remove origin
 ```
@@ -41,10 +41,12 @@ git remote remove origin
 - `docs/allowance_matrix_template.md` — Reusable 8-dimension × 6-class × 4-tier template and YAML header.
 - `docs/trust_zone_discovery_worksheet.md` — Blank 5-zone × 8-dimension policy discovery worksheet (Mobile/MFA, Managed Laptop, VDI, PAM/MFT/Cloud, Isolated Lab).
 - `docs/mft_cloud_control_plane_pattern.md` — Reference pattern separating MFT/EFT + S3 control-plane observability, approval-gated mutations, and prohibited data-plane payloads.
+- `docs/ai_assistant_boundaries.md` — Guardrails for AI coding assistants reading this repo one-way.
+- `examples/` — Schema-validated example envelopes (`eft_readonly_control_plane.envelope.json`, `eft_mutation_approval_gated.envelope.json`) and a worked synthetic zone worksheet (`zone_discovery_filled_synthetic.yaml`).
 - `schemas/allowance_envelope.schema.json` — JSON Schema (Draft 2020-12) for envelope validation.
-- `src/allowance_evaluator.py` — Stdlib-only fail-closed evaluator, tamper-evident hash-chained ledger, emergency kill switch, untrusted-evidence wrapper, and `127.0.0.1` synthetic MFT/EFT mock target (`T1`–`T6`).
-- `tests/test_allowance_evaluator.py` — Deterministic unit and integration tests.
-- `tools/sanitize_check.py` — Pre-publish leak scanner covering tracked files and commit messages.
+- `src/allowance_evaluator.py` — Stdlib-only fail-closed evaluator, `validate-envelope` CLI, tamper-evident hash-chained ledger, emergency kill switch, untrusted-evidence wrapper, and `127.0.0.1` synthetic MFT/EFT mock target (`T1`–`T6`).
+- `tests/test_allowance_evaluator.py` — Deterministic unit, schema, and integration tests.
+- `tools/sanitize_check.py` — Pre-publish leak scanner covering tracked files, commit messages/emails, and optional external `--blocklist-file` / `SANITIZE_EXTRA_TERMS`.
 
 ## Quickstart
 
@@ -52,7 +54,14 @@ git remote remove origin
 ruff check .
 pytest -q
 python tools/sanitize_check.py --check-commits
+python -m src.allowance_evaluator validate-envelope examples/eft_readonly_control_plane.envelope.json --json
 python -m src.allowance_evaluator --json
+```
+
+To check against private/org-specific terms stored strictly outside the repo:
+
+```bash
+python tools/sanitize_check.py --check-commits --blocklist-file /path/to/local-blocklist.txt
 ```
 
 ## License

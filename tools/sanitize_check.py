@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
-"""Pre-publish sanitization scanner for tracked files and commit messages.
+"""Pre-publish sanitization scanner for tracked files and commit metadata.
 
-Fails closed (exit code 1) if any private IP, APIPA IP, MAC address, AWS ARN
-account ID, common secret prefix, local OS user path, or private homelab term
-is detected. Patterns for sensitive terms and secret prefixes are assembled via
-string joins so this scanner passes its own check cleanly.
+Fails closed (exit code 1) if any generic sensitive pattern is detected:
+  - RFC1918 private IPs (10/8, 172.16/12, 192.168/16) and APIPA (169.254/16)
+  - MAC addresses and AWS 12-digit account ARNs
+  - PEM private key headers and common API token prefixes
+  - Local OS user paths and personal consumer email addresses
+  - Optional org/project-specific terms supplied outside the repo via
+    --blocklist-file or the SANITIZE_EXTRA_TERMS environment variable
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 _SECRET_PREFIXES = (
@@ -26,17 +31,7 @@ _SECRET_PREFIXES = (
     "".join(["sk", "-"]),
 )
 
-_PRIVATE_TERMS = (
-    "".join(["codex", "vault"]),
-    "".join(["sentinel", "ai"]),
-    "".join(["ae", "on"]),
-    "".join(["net", "bird"]),
-    "".join(["elite", "book"]),
-    "".join(["len", "ovo"]),
-    "".join(["meta", "culus"]),
-    "".join(["kenne", "codex"]),
-    "".join(["hotmail", ".com"]),
-)
+_PEM_HEADER = "".join(["-----", "BEGIN "]) + r"[A-Z0-9 ]*" + "".join(["PRIVATE", " KEY-----"])
 
 _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
@@ -68,24 +63,65 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"(?i)(?:C:\\Users\\|/Users/|/home/)[A-Za-z0-9._-]+"),
     ),
     (
+        "pem_private_key",
+        re.compile(_PEM_HEADER),
+    ),
+    (
+        "personal_email",
+        re.compile(
+            r"(?i)\b[A-Za-z0-9._%+-]+@(?:gmail|hotmail|outlook|yahoo|icloud|protonmail)\.com\b"
+        ),
+    ),
+    (
         "secret_prefix",
         re.compile(
             r"(?:" + "|".join(re.escape(p) for p in _SECRET_PREFIXES) + r")[A-Za-z0-9]{12,}"
         ),
     ),
-    (
-        "private_term",
-        re.compile(r"(?i)\b(?:" + "|".join(re.escape(t) for t in _PRIVATE_TERMS) + r")\b"),
-    ),
 )
 
 
-def scan_text(text: str, *, source: str = "<input>") -> list[str]:
+def load_extra_terms(blocklist_file: Path | None = None) -> tuple[str, ...]:
+    """Load optional caller-supplied blocklist terms from file and env var."""
+    terms: list[str] = []
+    if blocklist_file is not None:
+        if not blocklist_file.is_file():
+            raise FileNotFoundError(f"Blocklist file not found: {blocklist_file}")
+        for raw_line in blocklist_file.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if line and not line.startswith("#"):
+                terms.append(line)
+    env_raw = os.environ.get("SANITIZE_EXTRA_TERMS", "")
+    if env_raw:
+        for item in env_raw.split(","):
+            cleaned = item.strip()
+            if cleaned:
+                terms.append(cleaned)
+    # Deduplicate while preserving order
+    return tuple(dict.fromkeys(terms))
+
+
+def _compile_extra_rule(extra_terms: Sequence[str]) -> re.Pattern[str] | None:
+    cleaned = [t.strip() for t in extra_terms if t.strip()]
+    if not cleaned:
+        return None
+    return re.compile(r"(?i)\b(?:" + "|".join(re.escape(t) for t in cleaned) + r")\b")
+
+
+def scan_text(
+    text: str,
+    *,
+    source: str = "<input>",
+    extra_terms: Sequence[str] = (),
+) -> list[str]:
     findings: list[str] = []
+    extra_rule = _compile_extra_rule(extra_terms)
     for line_no, line in enumerate(text.splitlines(), start=1):
         for rule_name, pattern in _RULES:
             if pattern.search(line):
                 findings.append(f"{source}:{line_no}: [{rule_name}] match detected")
+        if extra_rule is not None and extra_rule.search(line):
+            findings.append(f"{source}:{line_no}: [extra_blocklist_term] match detected")
     return findings
 
 
@@ -101,7 +137,7 @@ def _git_tracked_files(repo_root: Path) -> list[Path]:
 
 def _git_commit_messages(repo_root: Path) -> str:
     res = subprocess.run(
-        ["git", "-C", str(repo_root), "log", "--format=%H %s%n%b"],
+        ["git", "-C", str(repo_root), "log", "--format=%H %ae %ce %s%n%b"],
         capture_output=True,
         text=True,
         check=False,
@@ -109,7 +145,12 @@ def _git_commit_messages(repo_root: Path) -> str:
     return res.stdout if res.returncode == 0 else ""
 
 
-def scan_repo(repo_root: Path, *, check_commits: bool = False) -> list[str]:
+def scan_repo(
+    repo_root: Path,
+    *,
+    check_commits: bool = False,
+    extra_terms: Sequence[str] = (),
+) -> list[str]:
     findings: list[str] = []
     for path in _git_tracked_files(repo_root):
         if not path.is_file():
@@ -119,11 +160,11 @@ def scan_repo(repo_root: Path, *, check_commits: bool = False) -> list[str]:
             content = path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             continue
-        findings.extend(scan_text(content, source=rel))
+        findings.extend(scan_text(content, source=rel, extra_terms=extra_terms))
     if check_commits:
         log_text = _git_commit_messages(repo_root)
         if log_text:
-            findings.extend(scan_text(log_text, source="<git-log>"))
+            findings.extend(scan_text(log_text, source="<git-log>", extra_terms=extra_terms))
     return findings
 
 
@@ -138,11 +179,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check-commits",
         action="store_true",
-        help="Also scan git commit messages.",
+        help="Also scan git commit messages, author emails, and committer emails.",
+    )
+    parser.add_argument(
+        "--blocklist-file",
+        type=Path,
+        default=None,
+        help="Optional untracked file containing extra private/org terms (one per line).",
     )
     args = parser.parse_args(argv)
 
-    findings = scan_repo(args.repo, check_commits=args.check_commits)
+    extra_terms = load_extra_terms(args.blocklist_file)
+    findings = scan_repo(args.repo, check_commits=args.check_commits, extra_terms=extra_terms)
     if findings:
         for item in findings:
             print(item, file=sys.stderr)

@@ -10,19 +10,23 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install dev tools
-        run: python -m pip install --upgrade pip ruff pytest
+        run: python -m pip install --upgrade pip ruff pytest "jsonschema>=4.0"
       - name: Lint
         run: ruff check .
       - name: Test
         run: pytest -q
       - name: Sanitization check
         run: python tools/sanitize_check.py --check-commits
+      - name: Validate example envelopes
+        run: |
+          python -m src.allowance_evaluator validate-envelope examples/eft_readonly_control_plane.envelope.json --json
+          python -m src.allowance_evaluator validate-envelope examples/eft_mutation_approval_gated.envelope.json --json
       - name: Run synthetic loopback suite
         run: python -m src.allowance_evaluator --json

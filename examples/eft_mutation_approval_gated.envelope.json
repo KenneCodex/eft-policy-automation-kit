@@ -1,0 +1,40 @@
+{
+  "envelope_id": "ENV-EXAMPLE-EFT-MUTATION-001",
+  "status": "SYNTHETIC_LAB_ONLY",
+  "review_date_utc": "2026-12-23",
+  "policy_sources": [
+    {
+      "doc_ref": "docs/mft_cloud_control_plane_pattern.md",
+      "version_or_hash": "v0.2.0"
+    }
+  ],
+  "role_separation": {
+    "requester": "mft-operator-role",
+    "approver": "change-advisory-approver-role",
+    "executor": "mft-change-executor-svc",
+    "independent_verifier": "audit-reviewer-role"
+  },
+  "emergency_stop": {
+    "kill_switch_mechanism": "pause_change_queue_and_revoke_jit_credential",
+    "exception_escalation_owner": "security-owner-role",
+    "max_blast_radius": "single_ticket_bound_event_rule_or_job_retry"
+  },
+  "dimensions": {
+    "identity": "explicitly_permitted",
+    "interface": "explicitly_permitted",
+    "data_classification": "conditional",
+    "destination": "conditional",
+    "operation": "approval_required",
+    "environment": "conditional",
+    "autonomy": "approval_required",
+    "audit_requirements": "explicitly_permitted"
+  },
+  "allowed_destinations": [
+    "http://127.0.0.1:8080/api/v1/eft/status"
+  ],
+  "required_preconditions": [
+    "approved_change_ticket_bound",
+    "control_plane_only_no_payload_read",
+    "non_prod_verified_first"
+  ]
+}

@@ -1,0 +1,59 @@
+# Worked synthetic example (zero real organization, account, or endpoint data).
+worksheet_id: "ZONES-DISCOVERY-SYNTHETIC-EXAMPLE"
+status: "SYNTHETIC_LAB_ONLY"
+review_date_utc: "2026-12-23"
+
+role_separation:
+  requester_zone: "Zone 2 (Managed Endpoint) or Zone 3 (VDI)"
+  approver_zone: "Zone 1 (Out-of-Band MFA + Approval App)"
+  executor_zone: "Zone 4 (Authorized VPC / MFT API / Cloud IAM)"
+  independent_verifier: "Audit Review Role (distinct principal and session)"
+
+zones:
+  zone_1_mobile_authenticator:
+    policy_doc_ref: "POLICY-REF-PLACEHOLDER-MFA-001"
+    policy_owner: "IAM / Security"
+    classification:
+      identity: "conditional"
+      interface: "prohibited"
+      operation: "conditional"
+    notes: "Human MFA push and ticket approval only; zero automated execution."
+
+  zone_2_managed_endpoint:
+    policy_doc_ref: "POLICY-REF-PLACEHOLDER-ENDPOINT-001"
+    policy_owner: "Endpoint Security"
+    classification:
+      interface: "unknown"
+      destination: "unknown"
+      deferred_kvm: "prohibited"
+    notes: "Requester/documentation surface; no bridging to personal hardware."
+
+  zone_3_virtual_desktop:
+    policy_doc_ref: "POLICY-REF-PLACEHOLDER-VDI-001"
+    policy_owner: "Cloud / VDI Team"
+    classification:
+      data_classification: "conditional"
+      destination: "conditional"
+      external_ocr_or_kvm: "prohibited"
+    notes: "In-VPC endpoints only; no copy/export of VDI content outside the VPC."
+
+  zone_4_pam_mft_cloud:
+    policy_doc_ref: "POLICY-REF-PLACEHOLDER-MFT-PAM-001"
+    policy_owner: "MFT / PAM / Cloud Security"
+    classification:
+      identity: "approval_required"
+      interface: "conditional"
+      control_plane_metadata_read: "conditional"
+      control_plane_mutation: "approval_required"
+      data_plane_payload_read: "prohibited"
+    notes: "Dedicated least-privilege read-only API/IAM role first; zero payload reads."
+
+  zone_5_isolated_synthetic_lab:
+    policy_doc_ref: "docs/allowance_matrix_template.md"
+    policy_owner: "Lab Owner"
+    classification:
+      identity: "explicitly_permitted"
+      interface: "explicitly_permitted"
+      data_classification: "explicitly_permitted"
+      destination: "conditional"
+    notes: "127.0.0.1 loopback synthetic fixtures only; zero corporate credentials or data."

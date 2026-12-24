@@ -175,6 +175,26 @@ def wrap_untrusted_evidence(payload: Any) -> dict[str, Any]:
     }
 
 
+_DEFAULT_SCHEMA_PATH = (
+    Path(__file__).resolve().parents[1] / "schemas" / "allowance_envelope.schema.json"
+)
+
+
+def _envelope_hash_payload(
+    *,
+    envelope_id: str,
+    dimensions: dict[str, str],
+    required_preconditions: tuple[str, ...] | list[str],
+    allowed_destinations: tuple[str, ...] | list[str],
+) -> dict[str, Any]:
+    return {
+        "envelope_id": envelope_id,
+        "dimensions": dimensions,
+        "required_preconditions": list(required_preconditions),
+        "allowed_destinations": list(allowed_destinations),
+    }
+
+
 @dataclass(frozen=True)
 class PolicyEnvelope:
     envelope_id: str
@@ -184,15 +204,17 @@ class PolicyEnvelope:
     policy_hash: str = ""
 
     def __post_init__(self) -> None:
-        if not self.policy_hash:
-            computed = compute_policy_hash(
-                {
-                    "envelope_id": self.envelope_id,
-                    "dimensions": self.dimensions,
-                    "required_preconditions": list(self.required_preconditions),
-                    "allowed_destinations": list(self.allowed_destinations),
-                }
+        computed = compute_policy_hash(
+            _envelope_hash_payload(
+                envelope_id=self.envelope_id,
+                dimensions=self.dimensions,
+                required_preconditions=self.required_preconditions,
+                allowed_destinations=self.allowed_destinations,
             )
+        )
+        if self.policy_hash and self.policy_hash != computed:
+            raise ValueError("Provided policy_hash does not match envelope contents")
+        if not self.policy_hash:
             object.__setattr__(self, "policy_hash", computed)
 
 
@@ -221,6 +243,7 @@ def build_approval_record(
     request_id: str,
     approved: bool = True,
     decided_at_utc: str | None = None,
+    expires_at_utc: str | None = None,
 ) -> dict[str, Any]:
     record: dict[str, Any] = {
         "approver_id": approver_id,
@@ -229,6 +252,8 @@ def build_approval_record(
         "approved": approved,
         "decided_at_utc": decided_at_utc or utc_now_iso(),
     }
+    if expires_at_utc is not None:
+        record["expires_at_utc"] = expires_at_utc
     record["decision_hash"] = compute_decision_hash(record)
     return record
 
@@ -350,6 +375,13 @@ class FailClosedAllowanceEvaluator:
                 detail="request expiration missing, invalid, or expired",
             )
 
+        if request.policy_ref != envelope.envelope_id:
+            return self._deny(
+                request=request,
+                reason="IDENTITY_OR_POLICY_INVALID",
+                detail="policy_ref does not match envelope_id",
+            )
+
         if request.policy_hash != envelope.policy_hash:
             return self._deny(
                 request=request,
@@ -365,13 +397,13 @@ class FailClosedAllowanceEvaluator:
             )
 
         if (
-            envelope.allowed_destinations
-            and request.destination not in envelope.allowed_destinations
+            not envelope.allowed_destinations
+            or request.destination not in envelope.allowed_destinations
         ):
             return self._deny(
                 request=request,
                 reason="IDENTITY_OR_POLICY_INVALID",
-                detail="destination not on envelope allowlist",
+                detail="destination not on non-empty envelope allowlist",
             )
 
         if (
@@ -434,6 +466,12 @@ class FailClosedAllowanceEvaluator:
             )
 
         if needs_conditions:
+            if not envelope.required_preconditions:
+                return self._deny(
+                    request=request,
+                    reason="PRECONDITION_UNMET",
+                    detail="conditional dimension requires at least one declared precondition",
+                )
             unmet = [
                 cond
                 for cond in envelope.required_preconditions
@@ -454,6 +492,12 @@ class FailClosedAllowanceEvaluator:
                     reason="APPROVAL_REQUIRED_OR_INVALID",
                     detail="missing or non-approved decision record",
                 )
+            if rec.get("request_id") != request.request_id:
+                return self._deny(
+                    request=request,
+                    reason="APPROVAL_REQUIRED_OR_INVALID",
+                    detail="approval request_id mismatch",
+                )
             approver_id = str(rec.get("approver_id", "")).strip()
             if not approver_id or approver_id in (request.requester_id, request.executor_id):
                 return self._deny(
@@ -461,6 +505,14 @@ class FailClosedAllowanceEvaluator:
                     reason="APPROVAL_REQUIRED_OR_INVALID",
                     detail="approver must be distinct from requester and executor",
                 )
+            if "expires_at_utc" in rec:
+                approval_exp = _parse_utc(str(rec.get("expires_at_utc", "")))
+                if approval_exp is None or approval_exp <= now:
+                    return self._deny(
+                        request=request,
+                        reason="APPROVAL_REQUIRED_OR_INVALID",
+                        detail="approval expired or invalid expires_at_utc",
+                    )
             if rec.get("policy_hash") != envelope.policy_hash:
                 return self._deny(
                     request=request,
@@ -859,7 +911,149 @@ def run_synthetic_suite(
     return receipt
 
 
+def validate_envelope_file(
+    path: Path,
+    *,
+    schema_path: Path | None = None,
+) -> dict[str, Any]:
+    """Validate an allowance envelope JSON file against schema and fail-closed rules."""
+    errors: list[str] = []
+    schema_validated = False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "valid": False,
+            "file": path.name,
+            "envelope_id": None,
+            "policy_hash": None,
+            "schema_validated": False,
+            "blocking_dimensions": [],
+            "errors": [f"unparseable JSON: {exc}"],
+        }
+
+    if not isinstance(data, dict):
+        return {
+            "valid": False,
+            "file": path.name,
+            "envelope_id": None,
+            "policy_hash": None,
+            "schema_validated": False,
+            "blocking_dimensions": [],
+            "errors": ["envelope root must be a JSON object"],
+        }
+
+    target_schema = schema_path or _DEFAULT_SCHEMA_PATH
+    if target_schema.is_file():
+        try:
+            from jsonschema import Draft202012Validator
+        except ImportError:
+            schema_validated = False
+        else:
+            schema_obj = json.loads(target_schema.read_text(encoding="utf-8"))
+            validator = Draft202012Validator(schema_obj)
+            for err in sorted(validator.iter_errors(data), key=lambda e: list(e.path)):
+                loc = ".".join(str(p) for p in err.path) or "<root>"
+                errors.append(f"schema[{loc}]: {err.message}")
+            schema_validated = True
+
+    required_keys = (
+        "envelope_id",
+        "status",
+        "review_date_utc",
+        "role_separation",
+        "emergency_stop",
+        "dimensions",
+        "allowed_destinations",
+        "required_preconditions",
+    )
+    for key in required_keys:
+        if key not in data:
+            errors.append(f"missing required field: {key}")
+
+    dims = data.get("dimensions")
+    blocking_dimensions: list[str] = []
+    if isinstance(dims, dict):
+        for dim in ENVELOPE_DIMENSIONS:
+            val = dims.get(dim)
+            if val not in ALLOWANCE_CLASSES:
+                errors.append(f"invalid or missing dimension '{dim}': {val!r}")
+            elif val in ("unknown", "prohibited", "policy_conflict"):
+                blocking_dimensions.append(dim)
+        if any(dims.get(d) == "conditional" for d in ENVELOPE_DIMENSIONS):
+            if not data.get("required_preconditions"):
+                errors.append("conditional dimension requires non-empty required_preconditions")
+    else:
+        errors.append("dimensions must be an object")
+
+    roles = data.get("role_separation")
+    if isinstance(roles, dict):
+        req_r = str(roles.get("requester", "")).strip()
+        app_r = str(roles.get("approver", "")).strip()
+        exe_r = str(roles.get("executor", "")).strip()
+        ver_r = str(roles.get("independent_verifier", "")).strip()
+        if not all((req_r, app_r, exe_r, ver_r)):
+            errors.append("role_separation requires four non-empty distinct roles")
+        elif app_r in (req_r, exe_r):
+            errors.append("role_separation.approver must differ from requester and executor")
+    else:
+        errors.append("role_separation must be an object")
+
+    computed_hash: str | None = None
+    if isinstance(dims, dict) and isinstance(data.get("envelope_id"), str):
+        preconds = data.get("required_preconditions") or []
+        dests = data.get("allowed_destinations") or []
+        if isinstance(preconds, list) and isinstance(dests, list):
+            computed_hash = compute_policy_hash(
+                _envelope_hash_payload(
+                    envelope_id=data["envelope_id"],
+                    dimensions=dims,
+                    required_preconditions=preconds,
+                    allowed_destinations=dests,
+                )
+            )
+            supplied_hash = data.get("policy_hash")
+            if supplied_hash is not None and supplied_hash != computed_hash:
+                errors.append("supplied policy_hash does not match envelope contents")
+
+    return {
+        "valid": not errors,
+        "file": path.name,
+        "envelope_id": data.get("envelope_id"),
+        "policy_hash": computed_hash,
+        "schema_validated": schema_validated,
+        "blocking_dimensions": blocking_dimensions,
+        "errors": errors,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
+    import sys
+
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if raw_args and raw_args[0] == "validate-envelope":
+        vp = argparse.ArgumentParser(
+            prog="python -m src.allowance_evaluator validate-envelope",
+            description="Validate an allowance envelope JSON file.",
+        )
+        vp.add_argument("path", type=Path, help="Path to envelope JSON file.")
+        vp.add_argument("--schema", type=Path, default=None, help="Optional JSON schema path.")
+        vp.add_argument("--json", action="store_true", help="Print JSON output.")
+        vargs = vp.parse_args(raw_args[1:])
+        res = validate_envelope_file(vargs.path, schema_path=vargs.schema)
+        if vargs.json:
+            print(json.dumps(res, indent=2, sort_keys=True))
+        else:
+            status = "VALID" if res["valid"] else "INVALID"
+            print(
+                f"{res['file']}: {status} "
+                f"(schema_validated={res['schema_validated']}, "
+                f"blocking_dimensions={res['blocking_dimensions']})"
+            )
+            for err in res["errors"]:
+                print(f"  - {err}")
+        return 0 if res["valid"] else 1
+
     parser = argparse.ArgumentParser(
         description="Run synthetic MFT/EFT loopback allowance evaluator (T1-T6)."
     )
@@ -867,7 +1061,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ledger", type=Path, default=None, help="Output path for JSONL ledger.")
     parser.add_argument("--freeze", type=Path, default=None, help="Output path for freeze JSON.")
     parser.add_argument("--json", action="store_true", help="Print receipt JSON to stdout.")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_args)
 
     receipt = run_synthetic_suite(
         receipt_path=args.receipt,

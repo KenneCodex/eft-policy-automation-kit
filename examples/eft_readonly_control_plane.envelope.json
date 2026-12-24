@@ -1,0 +1,40 @@
+{
+  "envelope_id": "ENV-EXAMPLE-EFT-READONLY-001",
+  "status": "SYNTHETIC_LAB_ONLY",
+  "review_date_utc": "2026-12-23",
+  "policy_sources": [
+    {
+      "doc_ref": "docs/mft_cloud_control_plane_pattern.md",
+      "version_or_hash": "v0.2.0"
+    }
+  ],
+  "role_separation": {
+    "requester": "mft-operator-role",
+    "approver": "security-owner-role",
+    "executor": "mft-readonly-observer-svc",
+    "independent_verifier": "audit-reviewer-role"
+  },
+  "emergency_stop": {
+    "kill_switch_mechanism": "revoke_scoped_api_token_or_set_stop_flag",
+    "exception_escalation_owner": "security-owner-role",
+    "max_blast_radius": "read_only_control_plane_metadata_loopback"
+  },
+  "dimensions": {
+    "identity": "explicitly_permitted",
+    "interface": "explicitly_permitted",
+    "data_classification": "conditional",
+    "destination": "conditional",
+    "operation": "explicitly_permitted",
+    "environment": "conditional",
+    "autonomy": "explicitly_permitted",
+    "audit_requirements": "explicitly_permitted"
+  },
+  "allowed_destinations": [
+    "http://127.0.0.1:8080/api/v1/eft/status",
+    "http://127.0.0.1:8080/api/v1/s3/metadata"
+  ],
+  "required_preconditions": [
+    "control_plane_metadata_only",
+    "synthetic_data_only"
+  ]
+}
