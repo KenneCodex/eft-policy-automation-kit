@@ -33,6 +33,18 @@
     "http://127.0.0.1:8080/api/v1/eft/status",
     "http://127.0.0.1:8080/api/v1/s3/metadata"
   ],
+  "allowed_interface_tiers": [
+    "approved_mcp_or_native_api"
+  ],
+  "allowed_operations": [
+    "read"
+  ],
+  "allowed_data_classifications": [
+    "synthetic"
+  ],
+  "allowed_environments": [
+    "personal_isolated_lab"
+  ],
   "required_preconditions": [
     "control_plane_metadata_only",
     "synthetic_data_only"

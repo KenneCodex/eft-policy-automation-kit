@@ -10,7 +10,7 @@ Assign exactly one classification to every envelope dimension. **Technical avail
 | :--- | :--- | :--- |
 | `explicitly_permitted` | Yes (within documented scope) | Cite authoritative policy locator, owner, and audit sink |
 | `conditional` | Only when all preconditions pass | List objective preconditions; any unmet condition fails closed |
-| `approval_required` | No (until separate approval recorded) | Require distinct `approver_id != requester_id != executor_id` with matching `policy_hash` and `decision_hash` |
+| `approval_required` | No (until separate approval recorded) | Require distinct `approver_id != requester_id != executor_id` with matching `policy_hash`, `request_hash` and `decision_hash`, plus the approver's `signature` |
 | `prohibited` | No | Hard deny; no fallback tier permitted |
 | `unknown` | **No (fail closed)** | Default state before documentation-only policy discovery |
 | `policy_conflict` | **No (fail closed)** | Cite conflicting policy locators and escalate to policy owner |
@@ -42,6 +42,13 @@ emergency_stop:
   kill_switch_mechanism: "<token revoke / IAM disable / queue pause / flag file>"
   exception_escalation_owner: "<role>"
   max_blast_radius: "<bounded scope>"
+# Exact values a request may use. Empty lists deny everything.
+allowed_destinations: []
+allowed_interface_tiers: []
+allowed_operations: []
+allowed_data_classifications: []
+allowed_environments: []
+required_preconditions: []
 ```
 
 ## 4. Eight-Dimension Allowance Matrix

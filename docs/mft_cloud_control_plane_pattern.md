@@ -7,7 +7,7 @@ This generic reference pattern keeps automated workflows inside **Tier 1 (native
 | Lane | Scope | Example Capabilities | Default Classification |
 | :--- | :--- | :--- | :--- |
 | **Lane 1 — Control-Plane Observability** | Metadata and health only; zero file payload reads | MFT/EFT REST `GET` transfer/job/event-rule status, error codes, certificate expiry metadata; S3 `ListBucket`/`HeadObject`; audit log health | `conditional` / `approval_required` *(first candidate once policies clear)* |
-| **Lane 2 — Approval-Gated Mutations** | State-changing operations tied to a change ticket and distinct human approver | Retrying a failed job, rotating a key/certificate, updating an event rule, modifying a bucket policy | `approval_required` *(distinct `approver_id` + matching `policy_hash` + `decision_hash`)* |
+| **Lane 2 — Approval-Gated Mutations** | State-changing operations tied to a change ticket and distinct human approver | Retrying a failed job, rotating a key/certificate, updating an event rule, modifying a bucket policy | `approval_required` *(distinct `approver_id` + matching `policy_hash`, `request_hash` and `decision_hash` + approver `signature`)* |
 | **Lane 3 — Data-Plane Payloads & Bypasses** | Raw transferred file contents, credential extraction, control bypasses | Reading partner payload files into AI prompts, copying VDI screen contents off-boundary, replaying human PAM sessions, simulated KVM bypass | **`prohibited`** |
 
 ## 2. Role Separation Across Trust Zones

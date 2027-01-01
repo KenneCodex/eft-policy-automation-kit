@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pre-publish sanitization scanner for tracked files and commit metadata.
+"""Pre-publish sanitization scanner for tracked files and git history.
 
 Fails closed (exit code 1) if any generic sensitive pattern is detected:
   - RFC1918 private IPs (10/8, 172.16/12, 192.168/16) and APIPA (169.254/16)
@@ -8,27 +8,37 @@ Fails closed (exit code 1) if any generic sensitive pattern is detected:
   - Local OS user paths and personal consumer email addresses
   - Optional org/project-specific terms supplied outside the repo via
     --blocklist-file or the SANITIZE_EXTRA_TERMS environment variable
+
+With --check-commits it also scans every commit, tag and file version reachable from any
+ref, so content that was committed and later deleted is still reported.
 """
 
 from __future__ import annotations
 
 import argparse
+import codecs
 import os
 import re
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
-_SECRET_PREFIXES = (
-    "".join(["gh", "p_"]),
-    "".join(["gh", "o_"]),
-    "".join(["gh", "s_"]),
-    "".join(["AK", "IA"]),
-    "".join(["AS", "IA"]),
-    "".join(["xo", "xb-"]),
-    "".join(["xo", "xp-"]),
-    "".join(["sk", "-"]),
+# Split so that this file does not match its own rules.
+_SECRET_PATTERN = (
+    r"(?<![A-Za-z0-9])(?:"
+    + "|".join(
+        (
+            "".join(["gh", "[opsur]_"]) + r"[A-Za-z0-9]{12,}",
+            "".join(["github", "_pat_"]) + r"[A-Za-z0-9_]{12,}",
+            "".join(["A[KS]", "IA"]) + r"[A-Z0-9]{12,}",
+            "".join(["xo", "x[abeoprs]-"]) + r"[A-Za-z0-9-]{12,}",
+            "".join(["sk", "-"]) + r"(?:(?:proj|svcacct|admin|ant)-[A-Za-z0-9_-]{12,}"
+            r"|[A-Za-z0-9]{12,})",
+            "".join(["AI", "za"]) + r"[A-Za-z0-9_-]{16,}",
+        )
+    )
+    + ")"
 )
 
 _PEM_HEADER = "".join(["-----", "BEGIN "]) + r"[A-Z0-9 ]*" + "".join(["PRIVATE", " KEY-----"])
@@ -60,7 +70,7 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "local_user_path",
-        re.compile(r"(?i)(?:C:\\Users\\|/Users/|/home/)[A-Za-z0-9._-]+"),
+        re.compile(r"(?i)(?:[A-Z]:\\+Users\\+|/Users/|/home/)[A-Za-z0-9._-]+"),
     ),
     (
         "pem_private_key",
@@ -74,9 +84,7 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "secret_prefix",
-        re.compile(
-            r"(?:" + "|".join(re.escape(p) for p in _SECRET_PREFIXES) + r")[A-Za-z0-9]{12,}"
-        ),
+        re.compile(_SECRET_PATTERN),
     ),
 )
 
@@ -125,24 +133,56 @@ def scan_text(
     return findings
 
 
+def decode_bytes(data: bytes) -> str:
+    """Decode any file to scannable text, so no encoding can hide a match."""
+    if data.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        return data.decode("utf-32", errors="replace")
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return data.decode("utf-16", errors="replace")
+    # Mostly-ASCII UTF-16 without a BOM has a NUL in nearly every other byte.
+    nul_even, nul_odd = data[::2].count(0), data[1::2].count(0)
+    if max(nul_even, nul_odd) * 4 > len(data):
+        encoding = "utf-16-le" if nul_odd > nul_even else "utf-16-be"
+        return data.decode(encoding, errors="replace")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("latin-1")
+
+
+def _git(repo_root: Path, *args: str, stdin: bytes | None = None) -> bytes:
+    """Run git and raise if it fails, so a git error can never look like a clean scan."""
+    return subprocess.run(
+        ["git", "-C", str(repo_root), *args], input=stdin, capture_output=True, check=True
+    ).stdout
+
+
 def _git_tracked_files(repo_root: Path) -> list[Path]:
-    res = subprocess.run(
-        ["git", "-C", str(repo_root), "ls-files", "-z"],
-        capture_output=True,
-        check=True,
-    )
-    out = res.stdout.decode("utf-8", errors="replace")
+    out = _git(repo_root, "ls-files", "-z").decode("utf-8", errors="replace")
     return [repo_root / p for p in out.split("\0") if p]
 
 
-def _git_commit_messages(repo_root: Path) -> str:
-    res = subprocess.run(
-        ["git", "-C", str(repo_root), "log", "--format=%H %ae %ce %s%n%b"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return res.stdout if res.returncode == 0 else ""
+def _git_history(repo_root: Path) -> Iterator[tuple[str, str]]:
+    """Yield (source, text) for every commit, tag and blob reachable from any ref."""
+    if _git(repo_root, "rev-parse", "--is-shallow-repository").strip() == b"true":
+        print("warning: shallow clone, older history was not scanned", file=sys.stderr)
+    listing = _git(repo_root, "rev-list", "--objects", "--all").splitlines()
+    if not listing:
+        return
+    names = [line.partition(b" ") for line in listing]
+    request = b"".join(oid + b"\n" for oid, _, _ in names)
+    stream = _git(repo_root, "cat-file", "--batch", stdin=request)
+    pos = 0
+    for oid, _, name in names:
+        header_end = stream.index(b"\n", pos)
+        _, kind, size = stream[pos:header_end].split(b" ")
+        start = header_end + 1
+        end = start + int(size)
+        pos = end + 1
+        if kind == b"tree":
+            continue
+        label = name.decode("utf-8", errors="replace") if kind == b"blob" else kind.decode()
+        yield f"<history {oid[:10].decode()}> {label}", decode_bytes(stream[start:end])
 
 
 def scan_repo(
@@ -156,15 +196,11 @@ def scan_repo(
         if not path.is_file():
             continue
         rel = path.relative_to(repo_root).as_posix()
-        try:
-            content = path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            continue
+        content = decode_bytes(path.read_bytes())
         findings.extend(scan_text(content, source=rel, extra_terms=extra_terms))
     if check_commits:
-        log_text = _git_commit_messages(repo_root)
-        if log_text:
-            findings.extend(scan_text(log_text, source="<git-log>", extra_terms=extra_terms))
+        for source, text in _git_history(repo_root):
+            findings.extend(scan_text(text, source=source, extra_terms=extra_terms))
     return findings
 
 
@@ -179,7 +215,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check-commits",
         action="store_true",
-        help="Also scan git commit messages, author emails, and committer emails.",
+        help="Also scan all commits, tags and past file versions reachable from any ref.",
     )
     parser.add_argument(
         "--blocklist-file",

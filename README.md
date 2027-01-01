@@ -10,7 +10,7 @@ Zero runtime dependencies (Python 3.10+ standard library only). All built-in tes
 2. **Technical availability is never authorization.** Open ports, installed SDKs, or reachable endpoints do not grant permission.
 3. **Ambiguity fails closed.** Missing, undocumented (`unknown`), or conflicting (`policy_conflict`) classifications deny execution.
 4. **Control plane vs. data plane split.** Read-only observability (job/rule status, certificate expiry, storage metadata, audit logs) is separated from `prohibited` raw file payload ingestion.
-5. **Role separation.** Separate `requester`, `approver`, `executor`, and `independent_verifier`. Self-approval is rejected, and out-of-band MFA authenticator devices are never automated.
+5. **Role separation.** Separate `requester`, `approver`, `executor`, and `independent_verifier`. Self-approval is rejected, approvals are HMAC-signed by the approver and bound to one exact request, and out-of-band MFA authenticator devices are never automated.
 6. **Interface preference hierarchy.**
    - Tier 1: Approved MCP servers and native vendor APIs (`approved_mcp_or_native_api`)
    - Tier 2: Deterministic workflow orchestration (`deterministic_orchestration`)
@@ -44,13 +44,16 @@ git remote remove origin
 - `docs/ai_assistant_boundaries.md` — Guardrails for AI coding assistants reading this repo one-way.
 - `examples/` — Schema-validated example envelopes (`eft_readonly_control_plane.envelope.json`, `eft_mutation_approval_gated.envelope.json`) and a worked synthetic zone worksheet (`zone_discovery_filled_synthetic.yaml`).
 - `schemas/allowance_envelope.schema.json` — JSON Schema (Draft 2020-12) for envelope validation.
-- `src/allowance_evaluator.py` — Stdlib-only fail-closed evaluator, `validate-envelope` CLI, tamper-evident hash-chained ledger, emergency kill switch, untrusted-evidence wrapper, and `127.0.0.1` synthetic MFT/EFT mock target (`T1`–`T6`).
+- `src/allowance_evaluator.py` — Stdlib-only fail-closed evaluator, `validate-envelope` CLI, restart-safe hash-chained ledger, emergency kill switch, untrusted-evidence wrapper, and `127.0.0.1` synthetic MFT/EFT mock target (`T1`–`T6`).
 - `tests/test_allowance_evaluator.py` — Deterministic unit, schema, and integration tests.
-- `tools/sanitize_check.py` — Pre-publish leak scanner covering tracked files, commit messages/emails, and optional external `--blocklist-file` / `SANITIZE_EXTRA_TERMS`.
+- `tools/sanitize_check.py` — Pre-publish leak scanner covering tracked files, all reachable git history (commits, tags, deleted file versions), and optional external `--blocklist-file` / `SANITIZE_EXTRA_TERMS`.
 
 ## Quickstart
 
+The evaluator itself needs only the standard library. Linting, tests and `validate-envelope` need the dev extras; without `jsonschema`, validation reports the envelope as invalid rather than skipping the schema.
+
 ```bash
+python -m pip install ruff pytest "jsonschema>=4.0"
 ruff check .
 pytest -q
 python tools/sanitize_check.py --check-commits
@@ -63,6 +66,15 @@ To check against private/org-specific terms stored strictly outside the repo:
 ```bash
 python tools/sanitize_check.py --check-commits --blocklist-file /path/to/local-blocklist.txt
 ```
+
+## Using the Evaluator
+
+- **Scope:** an envelope must list its `allowed_interface_tiers`, `allowed_operations`, `allowed_data_classifications`, `allowed_environments` and `allowed_destinations`. Anything unlisted is denied, and an empty list denies everything.
+- **Approvals:** pass `approver_keys={"approver-id": key}` with a random key of at least 32 bytes per approver. Approvers sign with `build_approval_record(..., signing_key=key)`. HMAC keys are shared with the evaluator, so keep them away from requesters and executors.
+- **Restarts:** pass `ledger_path` to keep replay history, the audit ledger and any emergency stop across restarts. Without it, all state is in memory. Use one evaluator process per ledger.
+- **Ending an emergency stop:** remove the freeze file (and the kill-switch file, if set), then restart.
+
+**Limits:** the ledger has no signature, so someone who can rewrite both the ledger and its `.head.json` can forge history. Store the head hash somewhere separate if that matters. Requester identity and `preconditions_met` are supplied by the caller, which must verify them first.
 
 ## License
 
