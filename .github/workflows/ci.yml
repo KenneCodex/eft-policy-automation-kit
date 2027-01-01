@@ -16,8 +16,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Install dev tools
-        run: python -m pip install --upgrade pip ruff pytest "jsonschema>=4.0"
+      - name: Install package and dev dependencies
+        run: python -m pip install --upgrade pip -e ".[dev]"
       - name: Lint
         run: ruff check .
       - name: Test
@@ -26,7 +26,15 @@ jobs:
         run: python tools/sanitize_check.py --check-commits
       - name: Validate example envelopes
         run: |
-          python -m src.allowance_evaluator validate-envelope examples/eft_readonly_control_plane.envelope.json --json
-          python -m src.allowance_evaluator validate-envelope examples/eft_mutation_approval_gated.envelope.json --json
+          eft-policy-kit validate-envelope examples/eft_readonly_control_plane.envelope.json --json
+          eft-policy-kit validate-envelope examples/eft_mutation_approval_gated.envelope.json --json
+      - name: Evaluate sample request and verify hash-chained ledger
+        run: |
+          eft-policy-kit evaluate-request \
+            --envelope examples/eft_readonly_control_plane.envelope.json \
+            --request examples/sample_readonly_request.json \
+            --ledger /tmp/ci_allowance_ledger.jsonl \
+            --json
+          eft-policy-kit verify-ledger /tmp/ci_allowance_ledger.jsonl --json
       - name: Run synthetic loopback suite
-        run: python -m src.allowance_evaluator --json
+        run: eft-policy-kit run-suite --json

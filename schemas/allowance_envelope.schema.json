@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://example.invalid/eft-policy-automation-kit/schemas/allowance_envelope.schema.json",
-  "title": "Policy-First Automation Allowance Envelope v0.1",
+  "title": "Policy-First Automation Allowance Envelope v0.3",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -11,6 +11,10 @@
     "role_separation",
     "emergency_stop",
     "dimensions",
+    "allowed_operations",
+    "allowed_environments",
+    "allowed_interface_tiers",
+    "allowed_data_classifications",
     "allowed_destinations",
     "required_preconditions"
   ],
@@ -84,12 +88,56 @@
         "audit_requirements": {"$ref": "#/$defs/allowance_class"}
       }
     },
+    "allowed_operations": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "not": {"const": "data_plane_payload"}
+      }
+    },
+    "allowed_environments": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"type": "string", "minLength": 1}
+    },
+    "allowed_interface_tiers": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": ["native_api", "workflow_orchestration", "approved_ui_connector"]
+      }
+    },
+    "allowed_data_classifications": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "synthetic",
+          "public",
+          "control_plane_metadata",
+          "internal",
+          "confidential",
+          "restricted"
+        ]
+      }
+    },
     "allowed_destinations": {
       "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
       "items": {"type": "string", "minLength": 1}
     },
     "required_preconditions": {
       "type": "array",
+      "uniqueItems": true,
       "items": {"type": "string", "minLength": 1}
     },
     "policy_hash": {

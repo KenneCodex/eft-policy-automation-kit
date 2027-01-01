@@ -1,0 +1,52 @@
+"""Zero-dependency policy-first fail-closed automation allowance framework."""
+
+from eft_policy_kit.allowance_evaluator import (
+    ALLOWANCE_CLASSES,
+    DATA_CLASSIFICATIONS,
+    ENVELOPE_DIMENSIONS,
+    ENVELOPE_STATUSES,
+    INTERFACE_TIERS,
+    ActionRequest,
+    FailClosedAllowanceEvaluator,
+    PolicyEnvelope,
+    SyntheticMftLoopbackTarget,
+    build_approval_record,
+    compute_decision_hash,
+    compute_entry_hash,
+    compute_policy_hash,
+    compute_receipt_hash,
+    evaluate_request_files,
+    load_ledger_file,
+    run_synthetic_suite,
+    validate_envelope_file,
+    validate_ledger_entries,
+    validate_receipt_dict,
+    wrap_untrusted_evidence,
+)
+
+__version__ = "0.3.0"
+
+__all__ = [
+    "ALLOWANCE_CLASSES",
+    "DATA_CLASSIFICATIONS",
+    "ENVELOPE_DIMENSIONS",
+    "ENVELOPE_STATUSES",
+    "INTERFACE_TIERS",
+    "ActionRequest",
+    "FailClosedAllowanceEvaluator",
+    "PolicyEnvelope",
+    "SyntheticMftLoopbackTarget",
+    "__version__",
+    "build_approval_record",
+    "compute_decision_hash",
+    "compute_entry_hash",
+    "compute_policy_hash",
+    "compute_receipt_hash",
+    "evaluate_request_files",
+    "load_ledger_file",
+    "run_synthetic_suite",
+    "validate_envelope_file",
+    "validate_ledger_entries",
+    "validate_receipt_dict",
+    "wrap_untrusted_evidence",
+]

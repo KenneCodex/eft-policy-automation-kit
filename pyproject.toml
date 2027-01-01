@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eft-policy-automation-kit"
-version = "0.2.0"
-description = "Generic, policy-first fail-closed automation allowance framework and synthetic loopback evaluator for MFT/EFT and cloud control planes."
+version = "0.3.0"
+description = "Zero-dependency, policy-first fail-closed authorization framework for MFT and cloud object-storage control planes."
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
@@ -13,8 +13,15 @@ license = {text = "MIT"}
 [project.optional-dependencies]
 dev = ["ruff", "pytest", "jsonschema>=4.0"]
 
+[project.scripts]
+eft-policy-kit = "eft_policy_kit.allowance_evaluator:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["eft_policy_kit*"]
+
 [tool.pytest.ini_options]
-pythonpath = ["."]
+pythonpath = ["src", "."]
 testpaths = ["tests"]
 
 [tool.ruff]

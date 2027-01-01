@@ -1,0 +1,18 @@
+{
+  "request_id": "req-sample-readonly-001",
+  "requester_id": "mft-operator-alice",
+  "executor_id": "mft-readonly-observer-svc",
+  "ephemeral_instance_id": "eph-sample-001",
+  "expires_at_utc": "2099-12-31T23:59:59Z",
+  "policy_ref": "ENV-EXAMPLE-MFT-READONLY-001",
+  "policy_hash": "30ce788f96e3cf052533316dd93dc863a1dea2e7d661bbc1dca3f9cb7d6929c5",
+  "interface_tier": "native_api",
+  "operation": "read",
+  "destination": "http://127.0.0.1:8080/api/v1/mft/transfers/summary",
+  "data_classification": "control_plane_metadata",
+  "environment": "synthetic_lab",
+  "preconditions_met": {
+    "control_plane_metadata_only": true,
+    "synthetic_data_only": true
+  }
+}

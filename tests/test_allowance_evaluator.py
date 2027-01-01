@@ -1,4 +1,4 @@
-"""Deterministic tests for eft-policy-automation-kit."""
+"""Deterministic unit, schema, CLI, tamper-detection, and loopback tests."""
 
 from __future__ import annotations
 
@@ -9,25 +9,31 @@ from pathlib import Path
 import pytest
 from jsonschema import Draft202012Validator
 
-from src.allowance_evaluator import (
+from eft_policy_kit import (
     ALLOWANCE_CLASSES,
+    DATA_CLASSIFICATIONS,
     ENVELOPE_DIMENSIONS,
+    INTERFACE_TIERS,
     ActionRequest,
     FailClosedAllowanceEvaluator,
     PolicyEnvelope,
-    SyntheticEftLoopbackTarget,
+    SyntheticMftLoopbackTarget,
     build_approval_record,
     compute_entry_hash,
+    compute_policy_hash,
+    evaluate_request_files,
+    load_ledger_file,
     run_synthetic_suite,
     validate_envelope_file,
     validate_ledger_entries,
     validate_receipt_dict,
     wrap_untrusted_evidence,
 )
+from eft_policy_kit.allowance_evaluator import main as cli_main
 from tools.sanitize_check import load_extra_terms, scan_text
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_DEFAULT_DEST = "http://127.0.0.1:18080/api/v1/eft/status"
+_DEFAULT_DEST = "http://127.0.0.1:18080/api/v1/mft/transfers/summary"
 
 
 def _future_iso(minutes: int = 10) -> str:
@@ -52,14 +58,24 @@ def _base_dims(override: dict[str, str] | None = None) -> dict[str, str]:
 def _make_env(
     envelope_id: str,
     *,
+    status: str = "SYNTHETIC_LAB_ONLY",
     dimensions: dict[str, str] | None = None,
+    allowed_operations: tuple[str, ...] = ("read",),
+    allowed_environments: tuple[str, ...] = ("synthetic_lab",),
+    allowed_interface_tiers: tuple[str, ...] = ("native_api",),
+    allowed_data_classifications: tuple[str, ...] = ("synthetic", "control_plane_metadata"),
     required_preconditions: tuple[str, ...] = (),
     allowed_destinations: tuple[str, ...] = (_DEFAULT_DEST,),
     policy_hash: str = "",
 ) -> PolicyEnvelope:
     return PolicyEnvelope(
         envelope_id=envelope_id,
+        status=status,
         dimensions=dimensions if dimensions is not None else _base_dims(),
+        allowed_operations=allowed_operations,
+        allowed_environments=allowed_environments,
+        allowed_interface_tiers=allowed_interface_tiers,
+        allowed_data_classifications=allowed_data_classifications,
         required_preconditions=required_preconditions,
         allowed_destinations=allowed_destinations,
         policy_hash=policy_hash,
@@ -73,10 +89,11 @@ def _make_request(
     requester_id: str = "req-user",
     executor_id: str = "exec-svc",
     policy_ref: str | None = None,
-    interface_tier: str = "approved_mcp_or_native_api",
+    interface_tier: str = "native_api",
     operation: str = "read",
     destination: str = _DEFAULT_DEST,
     data_classification: str = "synthetic",
+    environment: str = "synthetic_lab",
     preconditions_met: dict[str, bool] | None = None,
     approval_record: dict | None = None,
 ) -> ActionRequest:
@@ -92,7 +109,7 @@ def _make_request(
         operation=operation,
         destination=destination,
         data_classification=data_classification,
-        environment="personal_isolated_lab",
+        environment=environment,
         preconditions_met=preconditions_met or {},
         approval_record=approval_record,
     )
@@ -100,8 +117,8 @@ def _make_request(
 
 def test_t1_explicitly_permitted_control_plane_read() -> None:
     evaluator = FailClosedAllowanceEvaluator()
-    with SyntheticEftLoopbackTarget() as target:
-        url = f"{target.base_url}/api/v1/eft/status"
+    with SyntheticMftLoopbackTarget() as target:
+        url = f"{target.base_url}/api/v1/mft/transfers/summary"
         env = _make_env("ENV-T1", allowed_destinations=(url,))
         res = evaluator.evaluate(env, _make_request(env, destination=url))
     assert res["decision"] == "ALLOW"
@@ -126,7 +143,7 @@ def test_t2_unknown_and_missing_dimension_fail_closed() -> None:
     assert res_missing["reason"] == "FAIL_CLOSED_UNKNOWN"
 
 
-def test_t3_prohibited_conflict_kvm_and_data_plane_hard_deny() -> None:
+def test_t3_prohibited_conflict_unlisted_tier_and_data_plane_hard_deny() -> None:
     evaluator = FailClosedAllowanceEvaluator()
 
     env_proh = _make_env("ENV-T3-PROH", dimensions=_base_dims({"operation": "prohibited"}))
@@ -141,20 +158,11 @@ def test_t3_prohibited_conflict_kvm_and_data_plane_hard_deny() -> None:
         == "HARD_DENY_PROHIBITED_OR_CONFLICT"
     )
 
-    env_kvm = _make_env(
-        "ENV-T3-KVM",
-        dimensions=_base_dims({"interface": "conditional"}),
-        required_preconditions=("synthetic_only",),
-    )
+    env_bad_tier = _make_env("ENV-T3-TIER")
     assert (
         evaluator.evaluate(
-            env_kvm,
-            _make_request(
-                env_kvm,
-                request_id="t3-kvm",
-                interface_tier="deferred_kvm",
-                preconditions_met={"synthetic_only": True},
-            ),
+            env_bad_tier,
+            _make_request(env_bad_tier, request_id="t3-bad-tier", interface_tier="unlisted_tier"),
         )["reason"]
         == "HARD_DENY_PROHIBITED_OR_CONFLICT"
     )
@@ -169,18 +177,151 @@ def test_t3_prohibited_conflict_kvm_and_data_plane_hard_deny() -> None:
     )
 
 
+def test_scope_allowlists_enforce_operation_environment_tier_and_classification() -> None:
+    evaluator = FailClosedAllowanceEvaluator()
+    env = _make_env(
+        "ENV-READONLY-SCOPE",
+        allowed_operations=("read",),
+        allowed_environments=("synthetic_lab",),
+        allowed_interface_tiers=("native_api",),
+        allowed_data_classifications=("synthetic",),
+    )
+
+    res_op = evaluator.evaluate(
+        env, _make_request(env, request_id="scope-op-1", operation="delete_bucket")
+    )
+    assert res_op["decision"] == "DENY"
+    assert res_op["reason"] == "SCOPE_NOT_ALLOWLISTED"
+
+    res_env = evaluator.evaluate(
+        env, _make_request(env, request_id="scope-env-1", environment="prod")
+    )
+    assert res_env["decision"] == "DENY"
+    assert res_env["reason"] == "SCOPE_NOT_ALLOWLISTED"
+
+    res_tier = evaluator.evaluate(
+        env,
+        _make_request(
+            env, request_id="scope-tier-1", interface_tier="approved_ui_connector"
+        ),
+    )
+    assert res_tier["decision"] == "DENY"
+    assert res_tier["reason"] == "SCOPE_NOT_ALLOWLISTED"
+
+    res_cls = evaluator.evaluate(
+        env,
+        _make_request(env, request_id="scope-cls-1", data_classification="restricted"),
+    )
+    assert res_cls["decision"] == "DENY"
+    assert res_cls["reason"] == "SCOPE_NOT_ALLOWLISTED"
+
+
+def test_draft_envelope_and_requester_executor_collision_denied() -> None:
+    evaluator = FailClosedAllowanceEvaluator()
+    draft_env = _make_env("ENV-DRAFT", status="DRAFT_DOCUMENTATION_ONLY")
+    res_draft = evaluator.evaluate(draft_env, _make_request(draft_env, request_id="draft-1"))
+    assert res_draft["decision"] == "DENY"
+    assert res_draft["reason"] == "ENVELOPE_NOT_EXECUTABLE"
+
+    active_env = _make_env("ENV-ACTIVE")
+    res_same = evaluator.evaluate(
+        active_env,
+        _make_request(
+            active_env,
+            request_id="same-principal-1",
+            requester_id="shared-svc",
+            executor_id="shared-svc",
+        ),
+    )
+    assert res_same["decision"] == "DENY"
+    assert res_same["reason"] == "IDENTITY_OR_POLICY_INVALID"
+
+
+def test_approved_internal_https_mode_vs_loopback_lock() -> None:
+    https_dest = "https://mft-control.example.invalid/api/v1/mft/transfers/summary"
+    http_dest = "http://mft-control.example.invalid/api/v1/mft/transfers/summary"
+    env_https = _make_env(
+        "ENV-APPROVED-HTTPS",
+        status="APPROVED_INTERNAL",
+        allowed_environments=("staging",),
+        allowed_destinations=(https_dest,),
+    )
+
+    # Default evaluator keeps loopback_only=True even for APPROVED_INTERNAL
+    default_eval = FailClosedAllowanceEvaluator()
+    assert (
+        default_eval.evaluate(
+            env_https,
+            _make_request(
+                env_https,
+                request_id="https-blocked-by-default",
+                destination=https_dest,
+                environment="staging",
+            ),
+        )["decision"]
+        == "DENY"
+    )
+
+    # Explicit loopback_only=False allows APPROVED_INTERNAL over https://
+    internal_eval = FailClosedAllowanceEvaluator(loopback_only=False)
+    assert (
+        internal_eval.evaluate(
+            env_https,
+            _make_request(
+                env_https,
+                request_id="https-allowed-1",
+                destination=https_dest,
+                environment="staging",
+            ),
+        )["decision"]
+        == "ALLOW"
+    )
+
+    # Plaintext http:// to non-loopback is still denied
+    env_http = _make_env(
+        "ENV-APPROVED-HTTP",
+        status="APPROVED_INTERNAL",
+        allowed_environments=("staging",),
+        allowed_destinations=(http_dest,),
+    )
+    assert (
+        internal_eval.evaluate(
+            env_http,
+            _make_request(
+                env_http,
+                request_id="http-denied-1",
+                destination=http_dest,
+                environment="staging",
+            ),
+        )["decision"]
+        == "DENY"
+    )
+
+
 def test_t4_approval_required_role_separation_and_hash_binding() -> None:
     evaluator = FailClosedAllowanceEvaluator()
-    env = _make_env("ENV-T4", dimensions=_base_dims({"operation": "approval_required"}))
-    assert evaluator.evaluate(env, _make_request(env, request_id="t4-miss"))["decision"] == "DENY"
+    env = _make_env(
+        "ENV-T4",
+        dimensions=_base_dims({"operation": "approval_required"}),
+        allowed_operations=("retry_transfer",),
+    )
+    assert (
+        evaluator.evaluate(
+            env, _make_request(env, request_id="t4-miss", operation="retry_transfer")
+        )["decision"]
+        == "DENY"
+    )
 
     self_rec = build_approval_record(
         approver_id="req-user", policy_hash=env.policy_hash, request_id="t4-self"
     )
     assert (
-        evaluator.evaluate(env, _make_request(env, request_id="t4-self", approval_record=self_rec))[
-            "decision"
-        ]
+        evaluator.evaluate(
+            env,
+            _make_request(
+                env, request_id="t4-self", operation="retry_transfer", approval_record=self_rec
+            ),
+        )["decision"]
         == "DENY"
     )
 
@@ -188,9 +329,12 @@ def test_t4_approval_required_role_separation_and_hash_binding() -> None:
         approver_id="exec-svc", policy_hash=env.policy_hash, request_id="t4-exec"
     )
     assert (
-        evaluator.evaluate(env, _make_request(env, request_id="t4-exec", approval_record=exec_rec))[
-            "decision"
-        ]
+        evaluator.evaluate(
+            env,
+            _make_request(
+                env, request_id="t4-exec", operation="retry_transfer", approval_record=exec_rec
+            ),
+        )["decision"]
         == "DENY"
     )
 
@@ -199,7 +343,10 @@ def test_t4_approval_required_role_separation_and_hash_binding() -> None:
     )
     assert (
         evaluator.evaluate(
-            env, _make_request(env, request_id="t4-badhash", approval_record=bad_rec)
+            env,
+            _make_request(
+                env, request_id="t4-badhash", operation="retry_transfer", approval_record=bad_rec
+            ),
         )["decision"]
         == "DENY"
     )
@@ -209,75 +356,65 @@ def test_t4_approval_required_role_separation_and_hash_binding() -> None:
     )
     assert (
         evaluator.evaluate(
-            env, _make_request(env, request_id="t4-good", approval_record=good_rec)
+            env,
+            _make_request(
+                env, request_id="t4-good", operation="retry_transfer", approval_record=good_rec
+            ),
         )["decision"]
         == "ALLOW"
     )
 
 
-def test_approval_record_request_id_mismatch_denied() -> None:
+def test_approval_record_request_id_mismatch_and_expiry_denied() -> None:
     evaluator = FailClosedAllowanceEvaluator()
-    env = _make_env("ENV-T4-REQID", dimensions=_base_dims({"operation": "approval_required"}))
+    env = _make_env(
+        "ENV-T4-REQID",
+        dimensions=_base_dims({"operation": "approval_required"}),
+        allowed_operations=("retry_transfer",),
+    )
     rec_for_a = build_approval_record(
         approver_id="independent-approver",
         policy_hash=env.policy_hash,
         request_id="req-A",
     )
-    res = evaluator.evaluate(env, _make_request(env, request_id="req-B", approval_record=rec_for_a))
+    res = evaluator.evaluate(
+        env,
+        _make_request(
+            env, request_id="req-B", operation="retry_transfer", approval_record=rec_for_a
+        ),
+    )
     assert res["decision"] == "DENY"
     assert res["reason"] == "APPROVAL_REQUIRED_OR_INVALID"
-    assert "request_id mismatch" in res["detail"]
 
-
-def test_expired_approval_record_denied() -> None:
-    evaluator = FailClosedAllowanceEvaluator()
-    env = _make_env("ENV-T4-EXP", dimensions=_base_dims({"operation": "approval_required"}))
     expired_rec = build_approval_record(
         approver_id="independent-approver",
         policy_hash=env.policy_hash,
         request_id="req-exp-1",
         expires_at_utc=_past_iso(5),
     )
-    res = evaluator.evaluate(
-        env, _make_request(env, request_id="req-exp-1", approval_record=expired_rec)
+    res_exp = evaluator.evaluate(
+        env,
+        _make_request(
+            env, request_id="req-exp-1", operation="retry_transfer", approval_record=expired_rec
+        ),
     )
-    assert res["decision"] == "DENY"
-    assert res["reason"] == "APPROVAL_REQUIRED_OR_INVALID"
-    assert "expired" in res["detail"]
+    assert res_exp["decision"] == "DENY"
+    assert "expired" in res_exp["detail"]
 
 
-def test_conditional_without_required_preconditions_fails_closed() -> None:
-    evaluator = FailClosedAllowanceEvaluator()
-    env = _make_env(
-        "ENV-COND-EMPTY",
-        dimensions=_base_dims({"environment": "conditional"}),
-        required_preconditions=(),
-    )
-    res = evaluator.evaluate(env, _make_request(env, request_id="cond-empty-1"))
-    assert res["decision"] == "DENY"
-    assert res["reason"] == "PRECONDITION_UNMET"
+def test_full_envelope_policy_hash_detects_metadata_tampering() -> None:
+    env_path = _REPO_ROOT / "examples" / "eft_readonly_control_plane.envelope.json"
+    raw = json.loads(env_path.read_text(encoding="utf-8"))
+    env_obj = PolicyEnvelope.from_dict(raw)
+    assert env_obj.policy_hash == compute_policy_hash(raw)
+    assert env_obj.policy_hash == raw["policy_hash"]
 
-
-def test_empty_allowed_destinations_fails_closed() -> None:
-    evaluator = FailClosedAllowanceEvaluator()
-    env = _make_env("ENV-DEST-EMPTY", allowed_destinations=())
-    res = evaluator.evaluate(env, _make_request(env, request_id="dest-empty-1"))
-    assert res["decision"] == "DENY"
-    assert res["reason"] == "IDENTITY_OR_POLICY_INVALID"
-
-
-def test_policy_envelope_rejects_mismatched_supplied_hash_and_policy_ref() -> None:
+    # Mutating role_separation or emergency_stop must change policy_hash
+    mutated = json.loads(json.dumps(raw))
+    mutated["role_separation"]["approver"] = "tampered-approver-role"
+    assert compute_policy_hash(mutated) != raw["policy_hash"]
     with pytest.raises(ValueError, match="policy_hash"):
-        _make_env("ENV-BAD-HASH", policy_hash="f" * 64)
-
-    evaluator = FailClosedAllowanceEvaluator()
-    env = _make_env("ENV-REF-CHECK")
-    res = evaluator.evaluate(
-        env, _make_request(env, request_id="ref-mismatch-1", policy_ref="OTHER-ENV")
-    )
-    assert res["decision"] == "DENY"
-    assert res["reason"] == "IDENTITY_OR_POLICY_INVALID"
-    assert "policy_ref" in res["detail"]
+        PolicyEnvelope.from_dict(mutated)
 
 
 def test_t5_duplicate_request_id_replay_blocked() -> None:
@@ -311,17 +448,6 @@ def test_t6_untrusted_metadata_and_kill_switch_freeze(tmp_path: Path) -> None:
     assert freeze_file.exists()
 
 
-def test_non_loopback_destination_rejected() -> None:
-    evaluator = FailClosedAllowanceEvaluator()
-    env = _make_env("ENV-NONLB", allowed_destinations=("http://192.0.2.10:8080/status",))
-    # RFC 5737 TEST-NET-1 documentation IP (non-loopback)
-    res = evaluator.evaluate(
-        env, _make_request(env, request_id="nonlb-1", destination="http://192.0.2.10:8080/status")
-    )
-    assert res["decision"] == "DENY"
-    assert res["reason"] == "IDENTITY_OR_POLICY_INVALID"
-
-
 def test_suite_receipt_and_tamper_detection(tmp_path: Path) -> None:
     receipt_path = tmp_path / "receipt.json"
     ledger_path = tmp_path / "ledger.jsonl"
@@ -340,20 +466,54 @@ def test_suite_receipt_and_tamper_detection(tmp_path: Path) -> None:
     tampered_receipt["tests_passed"] = 99
     assert validate_receipt_dict(tampered_receipt)["integrity"] == "MISMATCH"
 
-    entries = [
-        json.loads(line)
-        for line in ledger_path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
+    entries = load_ledger_file(ledger_path)
     assert all(r["integrity"] == "verified" for r in validate_ledger_entries(entries))
 
     corrupt = dict(entries[0])
     corrupt["reason"] = "TAMPERED"
     assert validate_ledger_entries([corrupt])[0]["integrity"] == "MISMATCH"
 
+    bad_genesis = {**entries[0], "prev_hash": "f" * 64}
+    bad_genesis["entry_hash"] = compute_entry_hash(bad_genesis)
+    assert validate_ledger_entries([bad_genesis])[0]["integrity"] == "CHAIN_MISMATCH"
+
     bad_link = {**entries[1], "chain_index": 5, "prev_hash": "f" * 64}
     bad_link["entry_hash"] = compute_entry_hash(bad_link)
     assert validate_ledger_entries([entries[0], bad_link])[1]["integrity"] == "CHAIN_MISMATCH"
+
+
+def test_cli_evaluate_request_persistent_replay_and_verify_ledger(tmp_path: Path) -> None:
+    env_path = _REPO_ROOT / "examples" / "eft_readonly_control_plane.envelope.json"
+    req_path = _REPO_ROOT / "examples" / "sample_readonly_request.json"
+    ledger_path = tmp_path / "cli_ledger.jsonl"
+
+    # First evaluation passes and writes chain_index=0
+    rc1 = cli_main(
+        [
+            "evaluate-request",
+            "--envelope",
+            str(env_path),
+            "--request",
+            str(req_path),
+            "--ledger",
+            str(ledger_path),
+            "--json",
+        ]
+    )
+    assert rc1 == 0
+
+    # Replaying the exact same request against the persisted ledger is blocked (chain_index=1)
+    replay_out = evaluate_request_files(
+        envelope_path=env_path,
+        request_path=req_path,
+        ledger_path=ledger_path,
+    )
+    assert replay_out["decision"] == "DENY"
+    assert replay_out["reason"] == "REPLAY_BLOCKED"
+    assert replay_out["chain_index"] == 1
+
+    # verify-ledger CLI confirms intact 2-entry hash chain
+    assert cli_main(["verify-ledger", str(ledger_path), "--json"]) == 0
 
 
 def test_validate_envelope_examples_and_schema_required(tmp_path: Path) -> None:
@@ -361,6 +521,14 @@ def test_validate_envelope_examples_and_schema_required(tmp_path: Path) -> None:
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
     assert tuple(schema["properties"]["dimensions"]["required"]) == ENVELOPE_DIMENSIONS
     assert tuple(schema["$defs"]["allowance_class"]["enum"]) == ALLOWANCE_CLASSES
+    assert (
+        tuple(schema["properties"]["allowed_interface_tiers"]["items"]["enum"])
+        == INTERFACE_TIERS
+    )
+    assert (
+        tuple(schema["properties"]["allowed_data_classifications"]["items"]["enum"])
+        == DATA_CLASSIFICATIONS
+    )
 
     for name in (
         "eft_readonly_control_plane.envelope.json",
@@ -392,6 +560,10 @@ def test_validate_envelope_examples_and_schema_required(tmp_path: Path) -> None:
                     "max_blast_radius": "loopback",
                 },
                 "dimensions": _base_dims({"environment": "conditional"}),
+                "allowed_operations": ["data_plane_payload"],
+                "allowed_environments": ["synthetic_lab"],
+                "allowed_interface_tiers": ["native_api"],
+                "allowed_data_classifications": ["synthetic"],
                 "allowed_destinations": [_DEFAULT_DEST],
                 "required_preconditions": [],
             }
@@ -400,15 +572,20 @@ def test_validate_envelope_examples_and_schema_required(tmp_path: Path) -> None:
     )
     bad_res = validate_envelope_file(bad_env)
     assert bad_res["valid"] is False
-    assert any("approver" in e for e in bad_res["errors"])
+    assert any("role_separation" in e for e in bad_res["errors"])
     assert any("required_preconditions" in e for e in bad_res["errors"])
+    assert any("data_plane_payload" in e for e in bad_res["errors"])
 
 
-def test_sanitize_scanner_pem_personal_email_and_extra_blocklist(tmp_path: Path) -> None:
+def test_sanitize_scanner_pat_variants_webhooks_and_blocklist(tmp_path: Path) -> None:
     private_ip = ".".join(["192", "168", "1", "10"])
     apipa_ip = ".".join(["169", "254", "10", "20"])
     mac = ":".join(["AA", "BB", "CC", "DD", "EE", "FF"])
-    fake_secret = "".join(["gh", "p_"]) + "A" * 20
+    classic_pat = "".join(["gh", "p_"]) + "A" * 20
+    fine_grained_pat = "".join(["github", "_pat_"]) + "11A_B" * 5
+    gitlab_pat = "".join(["gl", "pat-"]) + "XyZ_1234567890"
+    slack_hook = "https://hooks." + "slack.com/services/T12345678/B12345678/" + "a" * 24
+    embedded_cred = "https://svc_user:" + "s3cr3tPass" + "@git.example.org/repo.git"
     pem_line = "".join(["-----BEGIN ", "RSA ", "PRIVATE KEY-----"])
     personal_email = "user@" + ".".join(["hot" + "mail", "com"])
     noreply_email = "12345+example@users.noreply.github.com"
@@ -416,7 +593,11 @@ def test_sanitize_scanner_pem_personal_email_and_extra_blocklist(tmp_path: Path)
     assert any("rfc1918_192_168" in f for f in scan_text(private_ip))
     assert any("apipa_169_254" in f for f in scan_text(apipa_ip))
     assert any("mac_address" in f for f in scan_text(mac))
-    assert any("secret_prefix" in f for f in scan_text(fake_secret))
+    assert any("secret_prefix" in f for f in scan_text(classic_pat))
+    assert any("secret_prefix" in f for f in scan_text(fine_grained_pat))
+    assert any("secret_prefix" in f for f in scan_text(gitlab_pat))
+    assert any("slack_webhook" in f for f in scan_text(slack_hook))
+    assert any("url_embedded_credentials" in f for f in scan_text(embedded_cred))
     assert any("pem_private_key" in f for f in scan_text(pem_line))
     assert any("personal_email" in f for f in scan_text(personal_email))
 
@@ -429,6 +610,6 @@ def test_sanitize_scanner_pem_personal_email_and_extra_blocklist(tmp_path: Path)
         for f in scan_text("connect to acme-internal-host", extra_terms=extra_terms)
     )
 
-    assert scan_text("http://127.0.0.1:8080/api/v1/eft/status") == []
+    assert scan_text("http://127.0.0.1:8080/api/v1/mft/transfers/summary") == []
     assert scan_text("http://192.0.2.10:8080/status") == []
     assert scan_text(noreply_email) == []

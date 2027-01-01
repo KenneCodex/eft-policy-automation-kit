@@ -4,42 +4,40 @@ status: "SYNTHETIC_LAB_ONLY"
 review_date_utc: "2026-12-23"
 
 role_separation:
-  requester_zone: "Zone 2 (Managed Endpoint) or Zone 3 (VDI)"
-  approver_zone: "Zone 1 (Out-of-Band MFA + Approval App)"
-  executor_zone: "Zone 4 (Authorized VPC / MFT API / Cloud IAM)"
+  requester_zone: "Zone 2 (Operator Workstation) or Zone 3 (Managed Bastion)"
+  approver_zone: "Zone 1 (Out-of-Band MFA + Change Ticket)"
+  executor_zone: "Zone 4 (Control-Plane Runtime — least-privilege service identity)"
   independent_verifier: "Audit Review Role (distinct principal and session)"
 
 zones:
-  zone_1_mobile_authenticator:
+  zone_1_out_of_band_mfa:
     policy_doc_ref: "POLICY-REF-PLACEHOLDER-MFA-001"
-    policy_owner: "IAM / Security"
+    policy_owner: "Identity & Access Management"
     classification:
       identity: "conditional"
       interface: "prohibited"
       operation: "conditional"
-    notes: "Human MFA push and ticket approval only; zero automated execution."
+    notes: "Human MFA verification and ticket approval only; zero automated execution."
 
-  zone_2_managed_endpoint:
-    policy_doc_ref: "POLICY-REF-PLACEHOLDER-ENDPOINT-001"
-    policy_owner: "Endpoint Security"
+  zone_2_operator_workstation:
+    policy_doc_ref: "POLICY-REF-PLACEHOLDER-WORKSTATION-001"
+    policy_owner: "Endpoint Engineering"
     classification:
       interface: "unknown"
       destination: "unknown"
-      deferred_kvm: "prohibited"
-    notes: "Requester/documentation surface; no bridging to personal hardware."
+    notes: "Policy authoring and CLI validation surface; no direct production credentials."
 
-  zone_3_virtual_desktop:
-    policy_doc_ref: "POLICY-REF-PLACEHOLDER-VDI-001"
-    policy_owner: "Cloud / VDI Team"
+  zone_3_managed_bastion:
+    policy_doc_ref: "POLICY-REF-PLACEHOLDER-BASTION-001"
+    policy_owner: "Platform Engineering"
     classification:
       data_classification: "conditional"
       destination: "conditional"
-      external_ocr_or_kvm: "prohibited"
-    notes: "In-VPC endpoints only; no copy/export of VDI content outside the VPC."
+    notes: "Allowlisted internal control-plane endpoints only; metadata-only queries."
 
-  zone_4_pam_mft_cloud:
-    policy_doc_ref: "POLICY-REF-PLACEHOLDER-MFT-PAM-001"
-    policy_owner: "MFT / PAM / Cloud Security"
+  zone_4_control_plane_runtime:
+    policy_doc_ref: "POLICY-REF-PLACEHOLDER-MFT-STORAGE-001"
+    policy_owner: "Platform Security"
     classification:
       identity: "approval_required"
       interface: "conditional"
@@ -50,10 +48,10 @@ zones:
 
   zone_5_isolated_synthetic_lab:
     policy_doc_ref: "docs/allowance_matrix_template.md"
-    policy_owner: "Lab Owner"
+    policy_owner: "Maintainer"
     classification:
       identity: "explicitly_permitted"
       interface: "explicitly_permitted"
       data_classification: "explicitly_permitted"
       destination: "conditional"
-    notes: "127.0.0.1 loopback synthetic fixtures only; zero corporate credentials or data."
+    notes: "127.0.0.1 loopback synthetic fixtures only; zero real credentials or data."

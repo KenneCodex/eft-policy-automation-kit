@@ -1,64 +1,72 @@
 # eft-policy-automation-kit
 
-A generic, employer-agnostic, **policy-first fail-closed governance kit** for evaluating Managed File Transfer (MFT / EFT) APIs, cloud object storage metadata (e.g., S3), virtual desktop workspaces (VDI), and Privileged Access Management (PAM) boundaries before enabling any automation.
+A zero-dependency, **policy-first fail-closed authorization framework** for governing automation against Managed File Transfer (MFT) gateways and cloud object-storage control planes.
 
-Zero runtime dependencies (Python 3.10+ standard library only). All built-in tests run strictly against an ephemeral `127.0.0.1` loopback mock server using synthetic fixtures only.
+Built on Python 3.10+ standard library only. Separates read-only control-plane observability from approval-gated mutations and prohibited data-plane payload access, producing tamper-evident hash-chained JSONL audit ledgers and self-hashed verification receipts.
 
 ## Core Invariants
 
-1. **Documentation-only discovery first.** Map written policies across all eight envelope dimensions before touching any live interface.
-2. **Technical availability is never authorization.** Open ports, installed SDKs, or reachable endpoints do not grant permission.
-3. **Ambiguity fails closed.** Missing, undocumented (`unknown`), or conflicting (`policy_conflict`) classifications deny execution.
-4. **Control plane vs. data plane split.** Read-only observability (job/rule status, certificate expiry, storage metadata, audit logs) is separated from `prohibited` raw file payload ingestion.
-5. **Role separation.** Separate `requester`, `approver`, `executor`, and `independent_verifier`. Self-approval is rejected, and out-of-band MFA authenticator devices are never automated.
-6. **Interface preference hierarchy.**
-   - Tier 1: Approved MCP servers and native vendor APIs (`approved_mcp_or_native_api`)
-   - Tier 2: Deterministic workflow orchestration (`deterministic_orchestration`)
-   - Tier 3: Structured UI automation (`structured_ui`)
-   - Tier 4: Simulated KVM (`deferred_kvm`) — deferred fallback only, never a control bypass.
-
-## One-Way Intake Model
-
-This repository is intended strictly as a **one-way generic upstream library**:
-
-```text
-[Generic Upstream Repo]  --one-way, pinned by commit SHA-->  [Private Internal Repo / Authorized VPC]
- (templates, schemas, synthetic tests only)                   (internal policy refs, real configs)
-```
-
-Never push internal policy excerpts, hostnames, bucket names, account IDs, logs, or work-derived artifacts back into a public upstream repository.
-
-When importing into an authorized internal workspace, pin by exact release tag/commit SHA and immediately detach the upstream remote so an accidental `git push` cannot leak internal edits:
-
-```bash
-git clone --branch v0.2.0 --depth 1 <upstream-https-url>
-cd eft-policy-automation-kit
-git remote remove origin
-```
+1. **Policy envelope before execution.** Every automated request must bind by SHA-256 `policy_hash` to a validated 8-dimension allowance envelope.
+2. **Technical reachability is never authorization.** Open ports, installed SDKs, or reachable endpoints do not grant permission to query or mutate state.
+3. **Ambiguity fails closed.** Missing, undocumented (`unknown`), or conflicting (`policy_conflict`) classifications deny execution immediately.
+4. **Explicit request-scope allowlists.** An envelope must explicitly allowlist `allowed_operations`, `allowed_environments`, `allowed_interface_tiers`, `allowed_data_classifications`, and `allowed_destinations`. Any unlisted verb, tier, classification, environment, or URI is denied.
+5. **Control plane vs. data plane separation.** Control-plane metadata (transfer status, rule health, certificate expiry, bucket/object headers, audit log status) is strictly isolated from raw transferred file payloads (`data_plane_payload` is hard-denied).
+6. **Role separation.** `requester`, `approver`, `executor`, and `independent_verifier` must be distinct principals. Self-approval and executor-approval are rejected, and human out-of-band MFA is never automated.
+7. **Three-tier interface boundary.**
+   - `native_api` — Typed REST/SDK APIs and approved tool connectors with least-privilege scoped credentials.
+   - `workflow_orchestration` — Deterministic runbooks, CI/CD jobs, and ticket/queue orchestrators.
+   - `approved_ui_connector` — Authorized DOM/accessibility or RPA connectors when no native API exists.
 
 ## Repository Layout
 
-- `docs/allowance_matrix_template.md` — Reusable 8-dimension × 6-class × 4-tier template and YAML header.
-- `docs/trust_zone_discovery_worksheet.md` — Blank 5-zone × 8-dimension policy discovery worksheet (Mobile/MFA, Managed Laptop, VDI, PAM/MFT/Cloud, Isolated Lab).
-- `docs/mft_cloud_control_plane_pattern.md` — Reference pattern separating MFT/EFT + S3 control-plane observability, approval-gated mutations, and prohibited data-plane payloads.
-- `docs/ai_assistant_boundaries.md` — Guardrails for AI coding assistants reading this repo one-way.
-- `examples/` — Schema-validated example envelopes (`eft_readonly_control_plane.envelope.json`, `eft_mutation_approval_gated.envelope.json`) and a worked synthetic zone worksheet (`zone_discovery_filled_synthetic.yaml`).
-- `schemas/allowance_envelope.schema.json` — JSON Schema (Draft 2020-12) for envelope validation.
-- `src/allowance_evaluator.py` — Stdlib-only fail-closed evaluator, `validate-envelope` CLI, tamper-evident hash-chained ledger, emergency kill switch, untrusted-evidence wrapper, and `127.0.0.1` synthetic MFT/EFT mock target (`T1`–`T6`).
-- `tests/test_allowance_evaluator.py` — Deterministic unit, schema, and integration tests.
-- `tools/sanitize_check.py` — Pre-publish leak scanner covering tracked files, commit messages/emails, and optional external `--blocklist-file` / `SANITIZE_EXTRA_TERMS`.
+- `src/eft_policy_kit/` — Installable zero-dependency Python package:
+  - `allowance_evaluator.py` — Fail-closed policy evaluator, full-envelope SHA-256 `policy_hash` validator, hash-chained JSONL ledger, emergency kill-switch freeze, untrusted-metadata wrapper, CLI (`validate-envelope`, `evaluate-request`, `verify-ledger`, `run-suite`), and `127.0.0.1` synthetic loopback harness (`T1`–`T6`).
+- `schemas/allowance_envelope.schema.json` — JSON Schema (Draft 2020-12) defining the canonical allowance envelope contract.
+- `examples/` — Hash-bound example envelopes (`eft_readonly_control_plane.envelope.json`, `eft_mutation_approval_gated.envelope.json`), sample action request (`sample_readonly_request.json`), and worked synthetic trust-zone worksheet (`zone_discovery_filled_synthetic.yaml`).
+- `docs/`
+  - `allowance_matrix_template.md` — Reusable 8-dimension × 6-class policy matrix template.
+  - `trust_zone_discovery_worksheet.md` — 5-zone × 8-dimension policy discovery worksheet.
+  - `mft_cloud_control_plane_pattern.md` — Reference architecture separating MFT + object-storage control-plane observability, approval-gated mutations, and prohibited data-plane payloads.
+  - `ai_assistant_boundaries.md` — Safety boundaries for AI agents and workflow orchestrators operating around MFT/storage control planes.
+- `tools/sanitize_check.py` — Pre-publish sanitization scanner for tracked files, commit metadata, and optional external `--blocklist-file` / `SANITIZE_EXTRA_TERMS`.
+- `tests/test_allowance_evaluator.py` — Deterministic unit, schema, CLI, tamper-detection, and loopback integration tests.
 
 ## Quickstart
 
 ```bash
+python -m pip install -e ".[dev]"
 ruff check .
 pytest -q
 python tools/sanitize_check.py --check-commits
-python -m src.allowance_evaluator validate-envelope examples/eft_readonly_control_plane.envelope.json --json
-python -m src.allowance_evaluator --json
 ```
 
-To check against private/org-specific terms stored strictly outside the repo:
+### CLI Usage
+
+Validate an allowance envelope offline against the JSON Schema and fail-closed rules:
+
+```bash
+python -m eft_policy_kit validate-envelope examples/eft_readonly_control_plane.envelope.json --json
+```
+
+Evaluate a structured action request against an envelope and append to a hash-chained JSONL ledger:
+
+```bash
+python -m eft_policy_kit evaluate-request \
+  --envelope examples/eft_readonly_control_plane.envelope.json \
+  --request examples/sample_readonly_request.json \
+  --ledger /tmp/allowance_ledger.jsonl \
+  --json
+
+python -m eft_policy_kit verify-ledger /tmp/allowance_ledger.jsonl --json
+```
+
+Run the built-in `127.0.0.1` synthetic loopback verification suite (`T1`–`T6`):
+
+```bash
+python -m eft_policy_kit run-suite --json
+```
+
+Run pre-publish sanitization with an optional external blocklist stored outside the repository:
 
 ```bash
 python tools/sanitize_check.py --check-commits --blocklist-file /path/to/local-blocklist.txt

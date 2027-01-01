@@ -1,11 +1,11 @@
 {
-  "envelope_id": "ENV-EXAMPLE-EFT-READONLY-001",
+  "envelope_id": "ENV-EXAMPLE-MFT-READONLY-001",
   "status": "SYNTHETIC_LAB_ONLY",
-  "review_date_utc": "2026-12-23",
+  "review_date_utc": "2027-01-01",
   "policy_sources": [
     {
       "doc_ref": "docs/mft_cloud_control_plane_pattern.md",
-      "version_or_hash": "v0.2.0"
+      "version_or_hash": "v0.3.0"
     }
   ],
   "role_separation": {
@@ -29,12 +29,26 @@
     "autonomy": "explicitly_permitted",
     "audit_requirements": "explicitly_permitted"
   },
+  "allowed_operations": [
+    "read"
+  ],
+  "allowed_environments": [
+    "synthetic_lab"
+  ],
+  "allowed_interface_tiers": [
+    "native_api"
+  ],
+  "allowed_data_classifications": [
+    "synthetic",
+    "control_plane_metadata"
+  ],
   "allowed_destinations": [
-    "http://127.0.0.1:8080/api/v1/eft/status",
-    "http://127.0.0.1:8080/api/v1/s3/metadata"
+    "http://127.0.0.1:8080/api/v1/mft/transfers/summary",
+    "http://127.0.0.1:8080/api/v1/storage/buckets/metadata"
   ],
   "required_preconditions": [
     "control_plane_metadata_only",
     "synthetic_data_only"
-  ]
+  ],
+  "policy_hash": "30ce788f96e3cf052533316dd93dc863a1dea2e7d661bbc1dca3f9cb7d6929c5"
 }
