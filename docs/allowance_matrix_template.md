@@ -10,7 +10,7 @@ Assign exactly one classification to every envelope dimension. **Technical avail
 | :--- | :--- | :--- |
 | `explicitly_permitted` | Yes (within allowlisted scope) | Cite authoritative policy locator, owner, and audit sink |
 | `conditional` | Only when all preconditions pass | Declare `required_preconditions`; any unmet condition fails closed |
-| `approval_required` | No (until distinct approval recorded) | Require `approver_id` distinct from `requester_id` and `executor_id`, bound to `request_id` and `policy_hash` |
+| `approval_required` | No (until distinct signed approval recorded) | Require `approver_id` distinct from `requester_id` and `executor_id` (case-insensitive), bound to `request_id`, `request_hash`, `policy_hash`, `decision_hash`, and HMAC-SHA256 `signature` |
 | `prohibited` | No | Hard deny; no fallback interface permitted |
 | `unknown` | **No (fail closed)** | Default state prior to written policy verification |
 | `policy_conflict` | **No (fail closed)** | Cite conflicting policy locators and escalate to policy owner |

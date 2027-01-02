@@ -28,7 +28,7 @@ jobs:
         run: |
           eft-policy-kit validate-envelope examples/eft_readonly_control_plane.envelope.json --json
           eft-policy-kit validate-envelope examples/eft_mutation_approval_gated.envelope.json --json
-      - name: Evaluate sample request and verify hash-chained ledger
+      - name: Evaluate sample request, signed mutation approval, and hash-chained ledger
         run: |
           eft-policy-kit evaluate-request \
             --envelope examples/eft_readonly_control_plane.envelope.json \

@@ -1,48 +1,63 @@
 #!/usr/bin/env python3
-"""Pre-publish sanitization scanner for tracked files and commit metadata.
+"""Pre-publish sanitization scanner for tracked files and reachable git history.
 
 Fails closed (exit code 1) if any generic sensitive pattern is detected:
   - RFC1918 private IPs (10/8, 172.16/12, 192.168/16) and APIPA (169.254/16)
   - MAC addresses and AWS 12-digit account ARNs
-  - PEM private key headers, common API/PAT token prefixes, Slack webhooks,
-    and URL-embedded credentials
-  - Local OS user paths and personal consumer email addresses
+  - PEM private key headers, API/PAT token prefixes, Slack webhooks, and
+    URL-embedded credentials
+  - Local OS user paths (any Windows drive letter, macOS, Linux) and personal
+    consumer email addresses
   - Optional org/project-specific terms supplied outside the repo via
     --blocklist-file or the SANITIZE_EXTRA_TERMS environment variable
+
+Decodes UTF-8, UTF-16 (with or without BOM), UTF-32, and Latin-1 files so
+non-UTF-8 encodings cannot hide a match. With --check-commits, scans every
+commit, annotated tag, and historical/deleted file blob reachable from any ref.
 """
 
 from __future__ import annotations
 
 import argparse
+import codecs
 import os
 import re
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
-_SECRET_PREFIXES = (
-    "".join(["github", "_pat_"]),
-    "".join(["gh", "p_"]),
-    "".join(["gh", "o_"]),
-    "".join(["gh", "s_"]),
-    "".join(["gh", "u_"]),
-    "".join(["gh", "r_"]),
-    "".join(["gl", "pat-"]),
-    "".join(["AK", "IA"]),
-    "".join(["AS", "IA"]),
-    "".join(["AI", "za"]),
-    "".join(["xo", "xb-"]),
-    "".join(["xo", "xp-"]),
-    "".join(["xo", "xa-"]),
-    "".join(["xo", "xr-"]),
-    "".join(["sk", "-"]),
+# Split prefixes and require a non-alphanumeric left boundary so ordinary words
+# such as "task-management" or "risk-proj-assessment" do not false-match "sk-".
+_SECRET_PATTERN = (
+    r"(?<![A-Za-z0-9])(?:"
+    + "|".join(
+        (
+            "".join(["gh", "[opsur]_"]) + r"[A-Za-z0-9]{12,}",
+            "".join(["github", "_pat_"]) + r"[A-Za-z0-9_]{12,}",
+            "".join(["gl", "pat-"]) + r"[A-Za-z0-9_-]{12,}",
+            "".join(["A[KS]", "IA"]) + r"[A-Z0-9]{12,}",
+            "".join(["xo", "x[abeoprs]-"]) + r"[A-Za-z0-9-]{12,}",
+            "".join(["sk", "-"])
+            + r"(?:(?:proj|svcacct|admin|ant)-[A-Za-z0-9_-]{12,}|[A-Za-z0-9]{12,})",
+            "".join(["AI", "za"]) + r"[A-Za-z0-9_-]{16,}",
+        )
+    )
+    + r")"
 )
 
 _PEM_HEADER = "".join(["-----", "BEGIN "]) + r"[A-Z0-9 ]*" + "".join(["PRIVATE", " KEY-----"])
 
 _SLACK_WEBHOOK = (
     r"https://hooks\.slack\.com/services/T[A-Z0-9]{6,}/B[A-Z0-9]{6,}/[A-Za-z0-9]{16,}"
+)
+
+_GH_PR_PREVIEW_RE = re.compile(
+    r"\A(?:tree [0-9a-f]{40}\n)"
+    r"(?:parent [0-9a-f]{40}\n){2}"
+    r"author [^\n]+\n"
+    r"committer GitHub <noreply@github\.com> \d+ [+-]\d{4}\n\n"
+    r"Merge [0-9a-f]{40} into [0-9a-f]{40}\s*\Z"
 )
 
 _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -72,7 +87,7 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "local_user_path",
-        re.compile(r"(?i)(?:C:\\Users\\|/Users/|/home/)[A-Za-z0-9._-]+"),
+        re.compile(r"(?i)(?:[A-Z]:\\+Users\\+|/Users/|/home/)[A-Za-z0-9._-]+"),
     ),
     (
         "pem_private_key",
@@ -86,9 +101,7 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "secret_prefix",
-        re.compile(
-            r"(?:" + "|".join(re.escape(p) for p in _SECRET_PREFIXES) + r")[A-Za-z0-9_-]{12,}"
-        ),
+        re.compile(_SECRET_PATTERN),
     ),
     (
         "slack_webhook",
@@ -99,6 +112,23 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"https?://[^\s:@/<>\"']+:[^\s@/<>\"']+@[A-Za-z0-9.-]+"),
     ),
 )
+
+
+def decode_bytes(data: bytes) -> str:
+    """Decode arbitrary file bytes to scannable text across UTF-32/UTF-16/UTF-8/Latin-1."""
+    if data.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        return data.decode("utf-32", errors="replace")
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return data.decode("utf-16", errors="replace")
+    if data:
+        nul_even, nul_odd = data[::2].count(0), data[1::2].count(0)
+        if max(nul_even, nul_odd) * 4 > len(data):
+            encoding = "utf-16-le" if nul_odd > nul_even else "utf-16-be"
+            return data.decode(encoding, errors="replace")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("latin-1")
 
 
 def load_extra_terms(blocklist_file: Path | None = None) -> tuple[str, ...]:
@@ -144,24 +174,47 @@ def scan_text(
     return findings
 
 
-def _git_tracked_files(repo_root: Path) -> list[Path]:
-    res = subprocess.run(
-        ["git", "-C", str(repo_root), "ls-files", "-z"],
+def _git(repo_root: Path, *args: str, stdin: bytes | None = None) -> bytes:
+    """Run git with check=True so a git failure never looks like a clean scan."""
+    return subprocess.run(
+        ["git", "-C", str(repo_root), *args],
+        input=stdin,
         capture_output=True,
         check=True,
-    )
-    out = res.stdout.decode("utf-8", errors="replace")
+    ).stdout
+
+
+def _git_tracked_files(repo_root: Path) -> list[Path]:
+    out = _git(repo_root, "ls-files", "-z").decode("utf-8", errors="replace")
     return [repo_root / p for p in out.split("\0") if p]
 
 
-def _git_commit_messages(repo_root: Path) -> str:
-    res = subprocess.run(
-        ["git", "-C", str(repo_root), "log", "--format=%H %ae %ce %s%n%b"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return res.stdout if res.returncode == 0 else ""
+def _git_history(repo_root: Path) -> Iterator[tuple[str, str]]:
+    """Yield (source, text) for every commit, tag, and blob reachable from any ref."""
+    if _git(repo_root, "rev-parse", "--is-shallow-repository").strip() == b"true":
+        print("warning: shallow clone, older history was not scanned", file=sys.stderr)
+    listing = _git(repo_root, "rev-list", "--objects", "--all").splitlines()
+    if not listing:
+        return
+    names = [line.partition(b" ") for line in listing]
+    request = b"".join(oid + b"\n" for oid, _, _ in names)
+    stream = _git(repo_root, "cat-file", "--batch", stdin=request)
+    pos = 0
+    for oid, _, name in names:
+        header_end = stream.index(b"\n", pos)
+        _, kind, size = stream[pos:header_end].split(b" ")
+        start = header_end + 1
+        end = start + int(size)
+        pos = end + 1
+        if kind == b"tree":
+            continue
+        text = decode_bytes(stream[start:end])
+        if kind == b"commit" and _GH_PR_PREVIEW_RE.match(text):
+            # Ignore only GitHub Actions' ephemeral refs/pull/*/merge preview header;
+            # all parent commits and tree blobs in the PR are still scanned in full.
+            continue
+        label = name.decode("utf-8", errors="replace") if kind == b"blob" else kind.decode()
+        yield f"<history {oid[:10].decode()}> {label}", text
 
 
 def scan_repo(
@@ -175,15 +228,11 @@ def scan_repo(
         if not path.is_file():
             continue
         rel = path.relative_to(repo_root).as_posix()
-        try:
-            content = path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            continue
+        content = decode_bytes(path.read_bytes())
         findings.extend(scan_text(content, source=rel, extra_terms=extra_terms))
     if check_commits:
-        log_text = _git_commit_messages(repo_root)
-        if log_text:
-            findings.extend(scan_text(log_text, source="<git-log>", extra_terms=extra_terms))
+        for source, text in _git_history(repo_root):
+            findings.extend(scan_text(text, source=source, extra_terms=extra_terms))
     return findings
 
 
@@ -198,7 +247,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check-commits",
         action="store_true",
-        help="Also scan git commit messages, author emails, and committer emails.",
+        help="Also scan all commits, tags, and historical file versions reachable from any ref.",
     )
     parser.add_argument(
         "--blocklist-file",

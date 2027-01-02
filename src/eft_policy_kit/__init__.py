@@ -5,6 +5,7 @@ from eft_policy_kit.allowance_evaluator import (
     DATA_CLASSIFICATIONS,
     ENVELOPE_DIMENSIONS,
     ENVELOPE_STATUSES,
+    EVALUABLE_STATUSES,
     INTERFACE_TIERS,
     ActionRequest,
     FailClosedAllowanceEvaluator,
@@ -15,22 +16,26 @@ from eft_policy_kit.allowance_evaluator import (
     compute_entry_hash,
     compute_policy_hash,
     compute_receipt_hash,
+    compute_request_hash,
     evaluate_request_files,
     load_ledger_file,
+    parse_approver_keys_json,
     run_synthetic_suite,
+    sign_decision,
     validate_envelope_file,
     validate_ledger_entries,
     validate_receipt_dict,
     wrap_untrusted_evidence,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "ALLOWANCE_CLASSES",
     "DATA_CLASSIFICATIONS",
     "ENVELOPE_DIMENSIONS",
     "ENVELOPE_STATUSES",
+    "EVALUABLE_STATUSES",
     "INTERFACE_TIERS",
     "ActionRequest",
     "FailClosedAllowanceEvaluator",
@@ -42,9 +47,12 @@ __all__ = [
     "compute_entry_hash",
     "compute_policy_hash",
     "compute_receipt_hash",
+    "compute_request_hash",
     "evaluate_request_files",
     "load_ledger_file",
+    "parse_approver_keys_json",
     "run_synthetic_suite",
+    "sign_decision",
     "validate_envelope_file",
     "validate_ledger_entries",
     "validate_receipt_dict",

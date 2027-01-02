@@ -6,7 +6,7 @@ Guardrails for AI agents, MCP tool wrappers, and workflow orchestrators interact
 2. **Reachability does not imply authorization:** Network access, loaded credentials, or passing synthetic tests never authorize unapproved queries or state changes. Undocumented dimensions remain `unknown` and fail closed.
 3. **Control-plane metadata only:** Restrict observability workflows to operational metadata (transfer status, queue health, certificate expiry, bucket/object headers, audit log health). Raw transferred file payloads (`data_plane_payload`) must never be ingested into prompts or automation logs.
 4. **Strict scope allowlisting:** Every `ActionRequest` must match the envelope's `policy_hash`, `allowed_operations`, `allowed_environments`, `allowed_interface_tiers`, `allowed_data_classifications`, and `allowed_destinations`. Non-loopback destinations require `APPROVED_INTERNAL` envelope status and `https://` transport.
-5. **Independent human approval for mutations:** State-changing operations require a signed/hashed approval record from an `approver_id` distinct from both `requester_id` and `executor_id`, bound to the exact `request_id` and `policy_hash`. Out-of-band MFA challenges must never be automated.
+5. **Independent HMAC-signed human approval for mutations:** State-changing operations require an HMAC-SHA256 signed approval record from an `approver_id` distinct from both `requester_id` and `executor_id`, bound to the exact `request_id`, `request_hash`, and `policy_hash`. Out-of-band MFA challenges must never be automated.
 6. **Verify envelopes and audit ledgers deterministically:**
    ```bash
    python -m eft_policy_kit validate-envelope <envelope.json> --json

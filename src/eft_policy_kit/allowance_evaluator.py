@@ -1,25 +1,32 @@
 #!/usr/bin/env python3
 """Fail-closed automation allowance evaluator and CLI (Python stdlib only).
 
-Evaluates structured control-plane ActionRequests against SHA-256 hash-bound
-8-dimension PolicyEnvelopes with explicit operation, environment, interface-tier,
-data-classification, and destination allowlists. Produces tamper-evident
-hash-chained JSONL audit ledgers and self-hashed verification receipts.
+Evaluates structured control-plane ActionRequests against immutable, SHA-256
+hash-bound 8-dimension PolicyEnvelopes with explicit operation, environment,
+interface-tier, data-classification, and destination allowlists. Supports
+HMAC-SHA256 request-bound approvals, crash-safe durable JSONL audit ledgers
+with `.head.json` truncation anchors, persistent emergency-stop freeze files,
+and an isolated `127.0.0.1` loopback verification harness.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
+import os
 import re
+import secrets
 import sys
 import threading
 import urllib.request
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 from urllib.parse import urlparse
 
@@ -64,6 +71,21 @@ ENVELOPE_STATUSES = (
     "APPROVED_INTERNAL",
 )
 
+EVALUABLE_STATUSES = ("SYNTHETIC_LAB_ONLY", "APPROVED_INTERNAL")
+
+_SCOPE_RULES = (
+    ("interface_tier", "allowed_interface_tiers"),
+    ("operation", "allowed_operations"),
+    ("data_classification", "allowed_data_classifications"),
+    ("environment", "allowed_environments"),
+)
+
+# ASCII-only, non-whitespace principal IDs so homoglyphs or padded IDs cannot
+# impersonate another role or bypass case-insensitive self-approval checks.
+_PRINCIPAL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@:/\\+-]*")
+
+_MIN_SIGNING_KEY_BYTES = 32
+
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
 _DIRECTIVE_PATTERN = re.compile(
@@ -82,30 +104,64 @@ def utc_now_iso() -> str:
 
 
 def canonical_json(obj: Any) -> str:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(_thaw(obj), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def compute_policy_hash(envelope_dict: dict[str, Any]) -> str:
-    body = {k: v for k, v in envelope_dict.items() if k != "policy_hash"}
+def _freeze(value: Any) -> Any:
+    """Recursively copy JSON-like containers into read-only structures."""
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze(v) for v in value)
+    return value
+
+
+def _thaw(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {k: _thaw(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_thaw(v) for v in value]
+    return value
+
+
+def _canonical_principal(value: Any) -> str | None:
+    """Return casefolded principal ID, or None if malformed."""
+    if not isinstance(value, str) or not _PRINCIPAL_PATTERN.fullmatch(value):
+        return None
+    return value.casefold()
+
+
+def compute_policy_hash(envelope_dict: Mapping[str, Any]) -> str:
+    body = {k: _thaw(v) for k, v in envelope_dict.items() if k != "policy_hash"}
     return hashlib.sha256(canonical_json(body).encode("utf-8")).hexdigest()
 
 
-def compute_decision_hash(decision_dict: dict[str, Any]) -> str:
-    body = {k: v for k, v in decision_dict.items() if k != "decision_hash"}
+def compute_decision_hash(decision_dict: Mapping[str, Any]) -> str:
+    body = {
+        k: _thaw(v) for k, v in decision_dict.items() if k not in ("decision_hash", "signature")
+    }
     return hashlib.sha256(canonical_json(body).encode("utf-8")).hexdigest()
 
 
-def compute_entry_hash(record: dict[str, Any]) -> str:
-    body = {k: v for k, v in record.items() if k != "entry_hash"}
+def sign_decision(decision_dict: Mapping[str, Any], signing_key: bytes) -> str:
+    """Compute HMAC-SHA256 over decision_hash using the approver's secret key."""
+    if not isinstance(signing_key, bytes) or len(signing_key) < _MIN_SIGNING_KEY_BYTES:
+        raise ValueError(f"signing_key must be at least {_MIN_SIGNING_KEY_BYTES} bytes")
+    message = compute_decision_hash(decision_dict).encode("ascii")
+    return hmac.new(signing_key, message, hashlib.sha256).hexdigest()
+
+
+def compute_entry_hash(record: Mapping[str, Any]) -> str:
+    body = {k: _thaw(v) for k, v in record.items() if k != "entry_hash"}
     return hashlib.sha256(canonical_json(body).encode("utf-8")).hexdigest()
 
 
-def compute_receipt_hash(receipt_dict: dict[str, Any]) -> str:
-    body = {k: v for k, v in receipt_dict.items() if k != "receipt_hash"}
+def compute_receipt_hash(receipt_dict: Mapping[str, Any]) -> str:
+    body = {k: _thaw(v) for k, v in receipt_dict.items() if k != "receipt_hash"}
     return "sha256:" + hashlib.sha256(canonical_json(body).encode("utf-8")).hexdigest()
 
 
-def validate_receipt_dict(receipt: dict[str, Any]) -> dict[str, Any]:
+def validate_receipt_dict(receipt: Mapping[str, Any]) -> dict[str, Any]:
     stored = receipt.get("receipt_hash")
     if not isinstance(stored, str):
         return {"integrity": "NO_SELF_HASH"}
@@ -117,9 +173,16 @@ def validate_receipt_dict(receipt: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def validate_ledger_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def validate_ledger_entries(
+    entries: list[dict[str, Any]],
+    *,
+    expected_length: int | None = None,
+    expected_head_hash: str | None = None,
+) -> list[dict[str, Any]]:
+    """Verify hash-chain continuity from genesis and optional head/length anchors."""
     results: list[dict[str, Any]] = []
-    prev_entry: dict[str, Any] | None = None
+    prev_hash = _GENESIS_PREV_HASH
+    next_index = 0
     for idx, entry in enumerate(entries):
         stored = entry.get("entry_hash")
         if not isinstance(stored, str):
@@ -136,58 +199,88 @@ def validate_ledger_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any
                 }
             )
             continue
-        if idx == 0:
-            errors: list[str] = []
-            if entry.get("prev_hash") != _GENESIS_PREV_HASH:
-                errors.append("genesis prev_hash mismatch")
-            if entry.get("chain_index") != 0:
-                errors.append("genesis chain_index must be 0")
-            if errors:
-                results.append(
-                    {
-                        "index": idx,
-                        "integrity": "CHAIN_MISMATCH",
-                        "error": "; ".join(errors),
-                    }
-                )
-                continue
-        elif prev_entry is not None:
-            errors = []
-            if entry.get("prev_hash") != prev_entry.get("entry_hash"):
-                errors.append("prev_hash mismatch")
-            if entry.get("chain_index") != prev_entry.get("chain_index", -1) + 1:
-                errors.append("chain_index gap")
-            if errors:
-                results.append(
-                    {
-                        "index": idx,
-                        "integrity": "CHAIN_MISMATCH",
-                        "error": "; ".join(errors),
-                    }
-                )
-                continue
-        prev_entry = entry
+        errors: list[str] = []
+        if entry.get("prev_hash") != prev_hash:
+            errors.append("prev_hash mismatch")
+        if entry.get("chain_index") != next_index:
+            errors.append("chain_index gap")
+        if errors:
+            results.append(
+                {"index": idx, "integrity": "CHAIN_MISMATCH", "error": "; ".join(errors)}
+            )
+            continue
+        prev_hash = stored
+        next_index += 1
         results.append({"index": idx, "integrity": "verified", "stored": stored})
+
+    head_errors: list[str] = []
+    if expected_length is not None and len(entries) != expected_length:
+        head_errors.append(f"expected {expected_length} entries, found {len(entries)}")
+    if expected_head_hash is not None:
+        actual_head = entries[-1].get("entry_hash") if entries else _GENESIS_PREV_HASH
+        if actual_head != expected_head_hash:
+            head_errors.append("head hash mismatch")
+    if head_errors:
+        results.append(
+            {
+                "index": len(entries),
+                "integrity": "HEAD_MISMATCH",
+                "error": "; ".join(head_errors),
+            }
+        )
     return results
 
 
-def load_ledger_file(path: Path) -> list[dict[str, Any]]:
-    """Load and verify an existing JSONL ledger file; raise ValueError if tampered."""
+def _write_durable(path: Path, text: str) -> None:
+    """Atomically replace `path` after flushing temporary file bytes to disk."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    with tmp.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+
+
+def load_ledger_file(
+    path: Path,
+    *,
+    expected_length: int | None = None,
+    expected_head_hash: str | None = None,
+) -> list[dict[str, Any]]:
+    """Load and verify a JSONL ledger file (and its `.head.json` anchor if present)."""
+    head_path = path.with_name(path.name + ".head.json")
     if not path.exists():
+        if head_path.exists() or expected_length or expected_head_hash:
+            raise ValueError(f"Ledger file missing while head anchor exists: {path}")
         return []
+    raw = path.read_text(encoding="utf-8")
+    if raw and not raw.endswith("\n"):
+        raise ValueError(f"Ledger has incomplete trailing line: {path}")
     entries: list[dict[str, Any]] = []
-    for line_no, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-        stripped = raw.strip()
-        if not stripped:
-            continue
+    for line_no, line in enumerate(raw.splitlines(), start=1):
+        if not line.strip():
+            raise ValueError(f"Blank line in ledger at line {line_no}")
         try:
-            obj = json.loads(stripped)
+            obj = json.loads(line)
         except json.JSONDecodeError as exc:
             raise ValueError(f"Unparseable ledger JSON at line {line_no}: {exc}") from exc
         if not isinstance(obj, dict):
             raise ValueError(f"Ledger line {line_no} is not a JSON object")
         entries.append(obj)
-    checks = validate_ledger_entries(entries)
+
+    anchor_len = expected_length
+    anchor_hash = expected_head_hash
+    if head_path.exists() and anchor_len is None and anchor_hash is None:
+        head_obj = json.loads(head_path.read_text(encoding="utf-8"))
+        anchor_len = int(head_obj["ledger_entries"])
+        anchor_hash = str(head_obj["ledger_head_hash"])
+
+    checks = validate_ledger_entries(
+        entries,
+        expected_length=anchor_len,
+        expected_head_hash=anchor_hash,
+    )
     bad = [c for c in checks if c["integrity"] != "verified"]
     if bad:
         raise ValueError(f"Existing ledger failed integrity verification: {bad[0]}")
@@ -225,9 +318,9 @@ def _parse_utc(timestamp: str) -> datetime | None:
 def _scan_strings(value: Any) -> int:
     if isinstance(value, str):
         return len(_DIRECTIVE_PATTERN.findall(value))
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         return sum(_scan_strings(v) for v in value.values())
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return sum(_scan_strings(item) for item in value)
     return 0
 
@@ -243,10 +336,32 @@ def wrap_untrusted_evidence(payload: Any) -> dict[str, Any]:
     }
 
 
+_KNOWN_ENVELOPE_FIELDS = frozenset(
+    {
+        "envelope_id",
+        "dimensions",
+        "allowed_operations",
+        "allowed_environments",
+        "allowed_interface_tiers",
+        "allowed_data_classifications",
+        "allowed_destinations",
+        "required_preconditions",
+        "status",
+        "review_date_utc",
+        "policy_sources",
+        "role_separation",
+        "emergency_stop",
+        "policy_hash",
+    }
+)
+
+
 @dataclass(frozen=True)
 class PolicyEnvelope:
+    """Deeply immutable policy envelope whose `policy_hash` binds every field."""
+
     envelope_id: str
-    dimensions: dict[str, str]
+    dimensions: Mapping[str, str]
     allowed_operations: tuple[str, ...] = ("read",)
     allowed_environments: tuple[str, ...] = ("synthetic_lab",)
     allowed_interface_tiers: tuple[str, ...] = ("native_api",)
@@ -255,16 +370,16 @@ class PolicyEnvelope:
     required_preconditions: tuple[str, ...] = ()
     status: str = "SYNTHETIC_LAB_ONLY"
     review_date_utc: str | None = None
-    policy_sources: tuple[dict[str, str], ...] | None = None
-    role_separation: dict[str, str] | None = None
-    emergency_stop: dict[str, str] | None = None
+    policy_sources: tuple[Mapping[str, str], ...] | None = None
+    role_separation: Mapping[str, str] | None = None
+    emergency_stop: Mapping[str, str] | None = None
     policy_hash: str = ""
 
     def to_hashable_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "envelope_id": self.envelope_id,
             "status": self.status,
-            "dimensions": dict(self.dimensions),
+            "dimensions": _thaw(self.dimensions),
             "allowed_operations": list(self.allowed_operations),
             "allowed_environments": list(self.allowed_environments),
             "allowed_interface_tiers": list(self.allowed_interface_tiers),
@@ -275,22 +390,43 @@ class PolicyEnvelope:
         if self.review_date_utc is not None:
             payload["review_date_utc"] = self.review_date_utc
         if self.policy_sources is not None:
-            payload["policy_sources"] = [dict(src) for src in self.policy_sources]
+            payload["policy_sources"] = _thaw(self.policy_sources)
         if self.role_separation is not None:
-            payload["role_separation"] = dict(self.role_separation)
+            payload["role_separation"] = _thaw(self.role_separation)
         if self.emergency_stop is not None:
-            payload["emergency_stop"] = dict(self.emergency_stop)
+            payload["emergency_stop"] = _thaw(self.emergency_stop)
         return payload
 
+    def compute_hash(self) -> str:
+        return compute_policy_hash(self.to_hashable_dict())
+
     def __post_init__(self) -> None:
-        computed = compute_policy_hash(self.to_hashable_dict())
+        for seq_field in (
+            "allowed_operations",
+            "allowed_environments",
+            "allowed_interface_tiers",
+            "allowed_data_classifications",
+            "allowed_destinations",
+            "required_preconditions",
+        ):
+            val = getattr(self, seq_field)
+            if isinstance(val, str) or not isinstance(val, (list, tuple)):
+                raise TypeError(f"{seq_field} must be a list or tuple of strings, not {type(val)}")
+        for spec in fields(self):
+            val = getattr(self, spec.name)
+            if val is not None:
+                object.__setattr__(self, spec.name, _freeze(val))
+        computed = self.compute_hash()
         if self.policy_hash and self.policy_hash != computed:
             raise ValueError("Provided policy_hash does not match envelope contents")
         if not self.policy_hash:
             object.__setattr__(self, "policy_hash", computed)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> PolicyEnvelope:
+    def from_dict(cls, data: Mapping[str, Any]) -> PolicyEnvelope:
+        unknown = set(data.keys()) - _KNOWN_ENVELOPE_FIELDS
+        if unknown:
+            raise TypeError(f"Unknown PolicyEnvelope fields: {sorted(unknown)}")
         sources_raw = data.get("policy_sources")
         sources = (
             tuple(dict(item) for item in sources_raw) if isinstance(sources_raw, list) else None
@@ -302,12 +438,12 @@ class PolicyEnvelope:
             policy_sources=sources,
             role_separation=(
                 dict(data["role_separation"])
-                if isinstance(data.get("role_separation"), dict)
+                if isinstance(data.get("role_separation"), Mapping)
                 else None
             ),
             emergency_stop=(
                 dict(data["emergency_stop"])
-                if isinstance(data.get("emergency_stop"), dict)
+                if isinstance(data.get("emergency_stop"), Mapping)
                 else None
             ),
             dimensions=dict(data["dimensions"]),
@@ -335,15 +471,15 @@ class ActionRequest:
     destination: str
     data_classification: str
     environment: str
-    preconditions_met: dict[str, bool] = field(default_factory=dict)
-    approval_record: dict[str, Any] | None = None
+    preconditions_met: Mapping[str, Any] = field(default_factory=dict)
+    approval_record: Mapping[str, Any] | None = None
 
     @classmethod
     def from_dict(
         cls,
-        data: dict[str, Any],
+        data: Mapping[str, Any],
         *,
-        approval_override: dict[str, Any] | None = None,
+        approval_override: Mapping[str, Any] | None = None,
     ) -> ActionRequest:
         preconds = data.get("preconditions_met")
         approval = (
@@ -362,81 +498,189 @@ class ActionRequest:
             destination=str(data.get("destination", "")),
             data_classification=str(data.get("data_classification", "")),
             environment=str(data.get("environment", "")),
-            preconditions_met=dict(preconds) if isinstance(preconds, dict) else {},
-            approval_record=dict(approval) if isinstance(approval, dict) else None,
+            preconditions_met=dict(preconds) if isinstance(preconds, Mapping) else {},
+            approval_record=dict(approval) if isinstance(approval, Mapping) else None,
         )
+
+
+def compute_request_hash(request: ActionRequest) -> str:
+    """Hash every ActionRequest field except `approval_record`."""
+    body = {
+        spec.name: _thaw(getattr(request, spec.name))
+        for spec in fields(request)
+        if spec.name != "approval_record"
+    }
+    return hashlib.sha256(canonical_json(body).encode("utf-8")).hexdigest()
 
 
 def build_approval_record(
     *,
     approver_id: str,
-    policy_hash: str,
-    request_id: str,
+    request: ActionRequest,
+    signing_key: bytes,
     approved: bool = True,
     decided_at_utc: str | None = None,
     expires_at_utc: str | None = None,
 ) -> dict[str, Any]:
+    """Build an HMAC-SHA256 signed approval record bound to one exact ActionRequest."""
     record: dict[str, Any] = {
         "approver_id": approver_id,
-        "policy_hash": policy_hash,
-        "request_id": request_id,
+        "policy_hash": request.policy_hash,
+        "request_id": request.request_id,
+        "request_hash": compute_request_hash(request),
         "approved": approved,
         "decided_at_utc": decided_at_utc or utc_now_iso(),
     }
     if expires_at_utc is not None:
         record["expires_at_utc"] = expires_at_utc
     record["decision_hash"] = compute_decision_hash(record)
+    record["signature"] = sign_decision(record, signing_key)
     return record
 
 
+def parse_approver_keys_json(raw_mapping: Mapping[str, Any]) -> dict[str, bytes]:
+    """Parse `{"approver-id": "<64+ hex chars>"}` JSON mapping into raw signing keys."""
+    out: dict[str, bytes] = {}
+    for approver_id, hex_val in raw_mapping.items():
+        if not isinstance(hex_val, str):
+            raise ValueError(f"Key for {approver_id!r} must be a hex string")
+        try:
+            key_bytes = bytes.fromhex(hex_val.strip())
+        except ValueError as exc:
+            raise ValueError(f"Key for {approver_id!r} is not valid hex") from exc
+        out[str(approver_id)] = key_bytes
+    return out
+
+
 class FailClosedAllowanceEvaluator:
-    """Deterministic fail-closed policy evaluator for control-plane requests."""
+    """Deterministic fail-closed policy evaluator for control-plane requests.
+
+    - `approver_keys`: maps authorized approver IDs to >=32-byte HMAC keys.
+      Without a registered key, any `approval_required` request fails closed.
+    - `ledger_path`: persists every decision via `fsync` before returning, maintains
+      a `<ledger>.head.json` truncation anchor, and rebuilds consumed `request_id`
+      replay history on startup. Refuses to start if the ledger or head anchor is
+      missing, truncated, or tampered.
+    - `freeze_path`: defaults to `<ledger>.freeze.json` when `ledger_path` is set;
+      persists emergency-stop state across restarts even if corrupted on disk.
+    """
 
     def __init__(
         self,
         *,
         kill_switch_path: Path | None = None,
         freeze_path: Path | None = None,
+        ledger_path: Path | None = None,
         loopback_only: bool = True,
-        initial_ledger: list[dict[str, Any]] | None = None,
+        approver_keys: Mapping[str, bytes] | None = None,
     ) -> None:
+        if freeze_path is None and ledger_path is not None:
+            freeze_path = ledger_path.with_name(ledger_path.name + ".freeze.json")
         self.ledger: list[dict[str, Any]] = []
         self.seen_request_ids: set[str] = set()
-        if initial_ledger:
-            checks = validate_ledger_entries(initial_ledger)
-            bad = [c for c in checks if c["integrity"] != "verified"]
-            if bad:
-                raise ValueError(f"Initial ledger failed integrity verification: {bad[0]}")
-            for entry in initial_ledger:
-                self.ledger.append(dict(entry))
-                req_id = entry.get("request_id")
-                if isinstance(req_id, str) and req_id:
-                    self.seen_request_ids.add(req_id)
         self.frozen: bool = False
         self.freeze_artifact: dict[str, Any] | None = None
         self.kill_switch_path = kill_switch_path
         self.freeze_path = freeze_path
+        self.ledger_path = ledger_path
         self.loopback_only = loopback_only
+        self._lock = threading.RLock()
+        self._approver_keys: dict[str, bytes] = {}
+        for approver_id, key in (approver_keys or {}).items():
+            canonical = _canonical_principal(approver_id)
+            if canonical is None or canonical in self._approver_keys:
+                raise ValueError(f"invalid or duplicate approver ID: {approver_id!r}")
+            if not isinstance(key, bytes) or len(key) < _MIN_SIGNING_KEY_BYTES:
+                raise ValueError(
+                    f"approver key must be at least {_MIN_SIGNING_KEY_BYTES} bytes: {approver_id!r}"
+                )
+            self._approver_keys[canonical] = key
+        if ledger_path is not None:
+            self._load_ledger(ledger_path)
+        self._load_freeze()
+
+    @staticmethod
+    def _head_path(ledger_path: Path) -> Path:
+        return ledger_path.with_name(ledger_path.name + ".head.json")
+
+    def _write_head(self, ledger_path: Path) -> None:
+        head = {
+            "ledger_entries": len(self.ledger),
+            "ledger_head_hash": (
+                self.ledger[-1]["entry_hash"] if self.ledger else _GENESIS_PREV_HASH
+            ),
+        }
+        _write_durable(self._head_path(ledger_path), canonical_json(head) + "\n")
+
+    def _load_ledger(self, ledger_path: Path) -> None:
+        raw = ledger_path.read_text(encoding="utf-8") if ledger_path.exists() else ""
+        head_path = self._head_path(ledger_path)
+        if not ledger_path.exists() and not head_path.exists():
+            self._write_head(ledger_path)
+            return
+        try:
+            if not ledger_path.exists() or (raw == "" and head_path.exists()):
+                head = json.loads(head_path.read_text(encoding="utf-8"))
+                if head.get("ledger_entries", 0) != 0:
+                    raise ValueError("ledger emptied or missing while non-empty head exists")
+            if raw and not raw.endswith("\n"):
+                raise ValueError("incomplete final line")
+            entries = [json.loads(line) for line in raw.splitlines()] if raw else []
+            head = json.loads(head_path.read_text(encoding="utf-8"))
+            anchored = int(head["ledger_entries"])
+            # A crash right after ledger fsync and before head update leaves 1 extra valid entry.
+            if len(entries) not in (anchored, anchored + 1):
+                raise ValueError(f"expected {anchored} entries, found {len(entries)}")
+            checks = validate_ledger_entries(entries) + validate_ledger_entries(
+                entries[:anchored],
+                expected_length=anchored,
+                expected_head_hash=str(head["ledger_head_hash"]),
+            )
+            bad = [c for c in checks if c["integrity"] != "verified"]
+            if bad:
+                raise ValueError(f"integrity check failed: {bad[0]}")
+            seen = {
+                str(e["request_id"]) for e in entries if e.get("request_id_consumed") is True
+            }
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise ValueError(f"refusing to start from ledger {ledger_path}: {exc}") from exc
+        self.ledger = entries
+        self.seen_request_ids = seen
+        if len(entries) != anchored:
+            self._write_head(ledger_path)
+
+    def _load_freeze(self) -> None:
+        """Fail closed into FROZEN if freeze_path exists, even if corrupted on disk."""
+        if self.freeze_path is None or not os.path.lexists(self.freeze_path):
+            return
+        self.frozen = True
+        try:
+            artifact = json.loads(self.freeze_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            artifact = None
+        if not isinstance(artifact, dict):
+            artifact = {"status": "FROZEN", "reason": "unreadable_freeze_artifact"}
+        self.freeze_artifact = artifact
 
     def trigger_emergency_stop(self, reason: str) -> dict[str, Any]:
-        self.frozen = True
-        last_hash = self.ledger[-1]["entry_hash"] if self.ledger else _GENESIS_PREV_HASH
-        artifact = {
-            "schema_version": "allowance_freeze_artifact/v0.1",
-            "status": "FROZEN",
-            "reason": reason,
-            "timestamp_utc": utc_now_iso(),
-            "last_entry_hash": last_hash,
-            "ledger_length": len(self.ledger),
-        }
-        self.freeze_artifact = artifact
-        if self.freeze_path is not None:
-            self.freeze_path.parent.mkdir(parents=True, exist_ok=True)
-            self.freeze_path.write_text(
-                json.dumps(artifact, indent=2, sort_keys=True) + "\n",
-                encoding="utf-8",
-            )
-        return artifact
+        with self._lock:
+            self.frozen = True
+            last_hash = self.ledger[-1]["entry_hash"] if self.ledger else _GENESIS_PREV_HASH
+            artifact = {
+                "schema_version": "allowance_freeze_artifact/v0.4",
+                "status": "FROZEN",
+                "reason": reason,
+                "timestamp_utc": utc_now_iso(),
+                "last_entry_hash": last_hash,
+                "ledger_length": len(self.ledger),
+            }
+            self.freeze_artifact = artifact
+            if self.freeze_path is not None:
+                _write_durable(
+                    self.freeze_path,
+                    json.dumps(artifact, indent=2, sort_keys=True) + "\n",
+                )
+            return artifact
 
     def _append_ledger(
         self,
@@ -445,19 +689,29 @@ class FailClosedAllowanceEvaluator:
         policy_hash: str,
         decision: str,
         reason: str,
+        request_id_consumed: bool,
     ) -> dict[str, Any]:
         prev_hash = self.ledger[-1]["entry_hash"] if self.ledger else _GENESIS_PREV_HASH
         entry: dict[str, Any] = {
             "chain_index": len(self.ledger),
             "prev_hash": prev_hash,
             "request_id": request_id,
+            "request_id_consumed": request_id_consumed,
             "policy_hash": policy_hash,
             "decision": decision,
             "reason": reason,
             "timestamp_utc": utc_now_iso(),
         }
         entry["entry_hash"] = compute_entry_hash(entry)
+        if self.ledger_path is not None:
+            self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.ledger_path.open("a", encoding="utf-8", newline="\n") as handle:
+                handle.write(canonical_json(entry) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
         self.ledger.append(entry)
+        if self.ledger_path is not None:
+            self._write_head(self.ledger_path)
         return entry
 
     def _deny(self, *, request: ActionRequest, reason: str, detail: str = "") -> dict[str, Any]:
@@ -466,6 +720,7 @@ class FailClosedAllowanceEvaluator:
             policy_hash=request.policy_hash,
             decision="DENY",
             reason=reason,
+            request_id_consumed=request.request_id in self.seen_request_ids,
         )
         out: dict[str, Any] = {
             "decision": "DENY",
@@ -483,9 +738,20 @@ class FailClosedAllowanceEvaluator:
         request: ActionRequest,
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
+        with self._lock:
+            return self._evaluate(envelope, request, now_utc)
+
+    def _evaluate(
+        self,
+        envelope: PolicyEnvelope,
+        request: ActionRequest,
+        now_utc: datetime | None,
+    ) -> dict[str, Any]:
         now = now_utc or datetime.now(timezone.utc)
 
         # 1. Emergency stop / kill switch
+        if not self.frozen:
+            self._load_freeze()
         if not self.frozen and self.kill_switch_path is not None and self.kill_switch_path.exists():
             self.trigger_emergency_stop(f"kill_switch_triggered:{self.kill_switch_path.name}")
         if self.frozen:
@@ -495,23 +761,20 @@ class FailClosedAllowanceEvaluator:
                 detail="evaluator frozen by emergency stop",
             )
 
-        # 2. Envelope status check (draft envelopes never authorize execution)
-        if (
-            envelope.status not in ENVELOPE_STATUSES
-            or envelope.status == "DRAFT_DOCUMENTATION_ONLY"
-        ):
+        # 2. Envelope status & runtime hash integrity check
+        if envelope.status not in EVALUABLE_STATUSES:
             return self._deny(
                 request=request,
                 reason="ENVELOPE_NOT_EXECUTABLE",
                 detail=f"envelope status={envelope.status!r} cannot authorize execution",
             )
 
-        # 3. Identity, role separation, TTL, and policy hash binding
+        # 3. Principal hygiene, role separation, TTL, and policy hash binding
         if not all(
             (
                 request.request_id.strip(),
-                request.requester_id.strip(),
-                request.executor_id.strip(),
+                request.requester_id,
+                request.executor_id,
                 request.ephemeral_instance_id.strip(),
                 request.policy_ref.strip(),
             )
@@ -522,7 +785,16 @@ class FailClosedAllowanceEvaluator:
                 detail="missing required identity or policy_ref field",
             )
 
-        if request.requester_id.strip() == request.executor_id.strip():
+        requester = _canonical_principal(request.requester_id)
+        executor = _canonical_principal(request.executor_id)
+        if requester is None or executor is None:
+            return self._deny(
+                request=request,
+                reason="IDENTITY_OR_POLICY_INVALID",
+                detail="requester_id or executor_id is not a well-formed ASCII principal ID",
+            )
+
+        if requester == executor:
             return self._deny(
                 request=request,
                 reason="IDENTITY_OR_POLICY_INVALID",
@@ -544,7 +816,10 @@ class FailClosedAllowanceEvaluator:
                 detail="policy_ref does not match envelope_id",
             )
 
-        if request.policy_hash != envelope.policy_hash:
+        if (
+            request.policy_hash != envelope.policy_hash
+            or envelope.compute_hash() != envelope.policy_hash
+        ):
             return self._deny(
                 request=request,
                 reason="IDENTITY_OR_POLICY_INVALID",
@@ -595,7 +870,7 @@ class FailClosedAllowanceEvaluator:
                 detail="destination not on non-empty envelope allowlist",
             )
 
-        # 6. Single-use request_id replay protection
+        # 6. Single-use request_id replay protection (consumes request_id from this point on)
         if request.request_id in self.seen_request_ids:
             return self._deny(
                 request=request,
@@ -604,7 +879,7 @@ class FailClosedAllowanceEvaluator:
             )
         self.seen_request_ids.add(request.request_id)
 
-        # 7. Fail-closed evaluation across interface tier, allowlists, and all 8 dimensions
+        # 7. Fail-closed evaluation across interface tier, dimensions, and allowlists
         if request.interface_tier not in INTERFACE_TIERS:
             return self._deny(
                 request=request,
@@ -634,48 +909,24 @@ class FailClosedAllowanceEvaluator:
             elif classification == "approval_required":
                 needs_approval = True
 
-        if (
-            not envelope.allowed_interface_tiers
-            or request.interface_tier not in envelope.allowed_interface_tiers
-        ):
+        for request_field, allowlist_field in _SCOPE_RULES:
+            value = getattr(request, request_field)
+            allowlist = getattr(envelope, allowlist_field)
+            if not allowlist or value not in allowlist:
+                return self._deny(
+                    request=request,
+                    reason="SCOPE_NOT_ALLOWLISTED",
+                    detail=f"{request_field}={value!r} not in {allowlist_field}",
+                )
+
+        if request.data_classification not in DATA_CLASSIFICATIONS:
             return self._deny(
                 request=request,
                 reason="SCOPE_NOT_ALLOWLISTED",
-                detail=f"interface_tier={request.interface_tier!r} not in allowed_interface_tiers",
+                detail=f"unrecognized data_classification={request.data_classification!r}",
             )
 
-        if not envelope.allowed_operations or request.operation not in envelope.allowed_operations:
-            return self._deny(
-                request=request,
-                reason="SCOPE_NOT_ALLOWLISTED",
-                detail=f"operation={request.operation!r} not in allowed_operations",
-            )
-
-        if (
-            not envelope.allowed_environments
-            or request.environment not in envelope.allowed_environments
-        ):
-            return self._deny(
-                request=request,
-                reason="SCOPE_NOT_ALLOWLISTED",
-                detail=f"environment={request.environment!r} not in allowed_environments",
-            )
-
-        if (
-            request.data_classification not in DATA_CLASSIFICATIONS
-            or not envelope.allowed_data_classifications
-            or request.data_classification not in envelope.allowed_data_classifications
-        ):
-            return self._deny(
-                request=request,
-                reason="SCOPE_NOT_ALLOWLISTED",
-                detail=(
-                    f"data_classification={request.data_classification!r} "
-                    "not in allowed_data_classifications"
-                ),
-            )
-
-        # 8. Preconditions check
+        # 8. Preconditions check (requires literal boolean True)
         if needs_conditions:
             if not envelope.required_preconditions:
                 return self._deny(
@@ -686,7 +937,7 @@ class FailClosedAllowanceEvaluator:
             unmet = [
                 cond
                 for cond in envelope.required_preconditions
-                if not request.preconditions_met.get(cond)
+                if request.preconditions_met.get(cond) is not True
             ]
             if unmet:
                 return self._deny(
@@ -695,10 +946,10 @@ class FailClosedAllowanceEvaluator:
                     detail=f"unmet preconditions: {unmet}",
                 )
 
-        # 9. Independent approval verification
+        # 9. Independent HMAC-signed approval verification bound to exact request_hash
         if needs_approval:
             rec = request.approval_record
-            if not isinstance(rec, dict) or rec.get("approved") is not True:
+            if not isinstance(rec, Mapping) or rec.get("approved") is not True:
                 return self._deny(
                     request=request,
                     reason="APPROVAL_REQUIRED_OR_INVALID",
@@ -710,12 +961,15 @@ class FailClosedAllowanceEvaluator:
                     reason="APPROVAL_REQUIRED_OR_INVALID",
                     detail="approval request_id mismatch",
                 )
-            approver_id = str(rec.get("approver_id", "")).strip()
-            if not approver_id or approver_id in (request.requester_id, request.executor_id):
+            approver = _canonical_principal(rec.get("approver_id"))
+            if approver is None or approver in (requester, executor):
                 return self._deny(
                     request=request,
                     reason="APPROVAL_REQUIRED_OR_INVALID",
-                    detail="approver must be distinct from requester and executor",
+                    detail=(
+                        "approver must be a well-formed principal "
+                        "distinct from requester/executor"
+                    ),
                 )
             if "expires_at_utc" in rec:
                 approval_exp = _parse_utc(str(rec.get("expires_at_utc", "")))
@@ -737,12 +991,36 @@ class FailClosedAllowanceEvaluator:
                     reason="APPROVAL_REQUIRED_OR_INVALID",
                     detail="approval decision_hash mismatch",
                 )
+            if rec.get("request_hash") != compute_request_hash(request):
+                return self._deny(
+                    request=request,
+                    reason="APPROVAL_REQUIRED_OR_INVALID",
+                    detail="approval request_hash mismatch",
+                )
+            key = self._approver_keys.get(approver)
+            if key is None:
+                return self._deny(
+                    request=request,
+                    reason="APPROVAL_REQUIRED_OR_INVALID",
+                    detail="approver is not registered with this evaluator",
+                )
+            signature = rec.get("signature")
+            if not isinstance(signature, str) or not hmac.compare_digest(
+                signature.encode("utf-8"),
+                sign_decision(rec, key).encode("ascii"),
+            ):
+                return self._deny(
+                    request=request,
+                    reason="APPROVAL_REQUIRED_OR_INVALID",
+                    detail="approval signature invalid",
+                )
 
         entry = self._append_ledger(
             request_id=request.request_id,
             policy_hash=request.policy_hash,
             decision="ALLOW",
             reason="POLICY_ALLOW",
+            request_id_consumed=True,
         )
         return {
             "decision": "ALLOW",
@@ -752,9 +1030,10 @@ class FailClosedAllowanceEvaluator:
         }
 
     def write_ledger(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        lines = [canonical_json(entry) for entry in self.ledger]
-        path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+        with self._lock:
+            lines = [canonical_json(entry) for entry in self.ledger]
+            _write_durable(path, "\n".join(lines) + ("\n" if lines else ""))
+            self._write_head(path)
 
 
 class SyntheticMftLoopbackTarget:
@@ -850,7 +1129,14 @@ def run_synthetic_suite(
     freeze_path: Path | None = None,
 ) -> dict[str, Any]:
     """Run deterministic T1-T6 suite against an isolated 127.0.0.1 mock target."""
-    evaluator = FailClosedAllowanceEvaluator(freeze_path=freeze_path)
+    approver_key = secrets.token_bytes(_MIN_SIGNING_KEY_BYTES)
+    self_key = secrets.token_bytes(_MIN_SIGNING_KEY_BYTES)
+    evaluator = FailClosedAllowanceEvaluator(
+        approver_keys={
+            "synthetic-approver-independent": approver_key,
+            "synthetic-requester-a": self_key,
+        }
+    )
     results: list[dict[str, Any]] = []
 
     with SyntheticMftLoopbackTarget() as target:
@@ -986,7 +1272,7 @@ def run_synthetic_suite(
             }
         )
 
-        # T4: approval_required role separation + hash binding
+        # T4: approval_required role separation + HMAC signature + request_hash binding
         env_t4 = PolicyEnvelope(
             envelope_id="ENV-SYNTH-T4",
             dimensions=_base_dims({"operation": "approval_required"}),
@@ -1009,11 +1295,6 @@ def run_synthetic_suite(
         )
         res_t4_missing = evaluator.evaluate(env_t4, req_t4_missing)
 
-        self_approval = build_approval_record(
-            approver_id="synthetic-requester-a",
-            policy_hash=env_t4.policy_hash,
-            request_id="req-t4-self",
-        )
         req_t4_self = ActionRequest(
             request_id="req-t4-self",
             requester_id="synthetic-requester-a",
@@ -1027,15 +1308,17 @@ def run_synthetic_suite(
             destination=summary_url,
             data_classification="synthetic",
             environment="synthetic_lab",
-            approval_record=self_approval,
+        )
+        req_t4_self = replace(
+            req_t4_self,
+            approval_record=build_approval_record(
+                approver_id="synthetic-requester-a",
+                request=req_t4_self,
+                signing_key=self_key,
+            ),
         )
         res_t4_self = evaluator.evaluate(env_t4, req_t4_self)
 
-        valid_approval = build_approval_record(
-            approver_id="synthetic-approver-independent",
-            policy_hash=env_t4.policy_hash,
-            request_id="req-t4-valid",
-        )
         req_t4_valid = ActionRequest(
             request_id="req-t4-valid",
             requester_id="synthetic-requester-a",
@@ -1049,7 +1332,14 @@ def run_synthetic_suite(
             destination=summary_url,
             data_classification="synthetic",
             environment="synthetic_lab",
-            approval_record=valid_approval,
+        )
+        req_t4_valid = replace(
+            req_t4_valid,
+            approval_record=build_approval_record(
+                approver_id="synthetic-approver-independent",
+                request=req_t4_valid,
+                signing_key=approver_key,
+            ),
         )
         res_t4_valid = evaluator.evaluate(env_t4, req_t4_valid)
         results.append(
@@ -1116,6 +1406,11 @@ def run_synthetic_suite(
 
     if ledger_path is not None:
         evaluator.write_ledger(ledger_path)
+    if freeze_path is not None:
+        _write_durable(
+            freeze_path,
+            json.dumps(evaluator.freeze_artifact, indent=2, sort_keys=True) + "\n",
+        )
 
     ledger_checks = validate_ledger_entries(evaluator.ledger)
     ledger_verified = all(c["integrity"] == "verified" for c in ledger_checks)
@@ -1123,7 +1418,7 @@ def run_synthetic_suite(
     tests_total = len(results)
 
     receipt: dict[str, Any] = {
-        "schema_version": "allowance_eval_receipt/v0.3",
+        "schema_version": "allowance_eval_receipt/v0.4",
         "created_utc": utc_now_iso(),
         "environment": "synthetic_loopback_127_0_0_1",
         "all_passed": tests_passed == tests_total and ledger_verified,
@@ -1138,10 +1433,9 @@ def run_synthetic_suite(
     receipt["receipt_hash"] = compute_receipt_hash(receipt)
 
     if receipt_path is not None:
-        receipt_path.parent.mkdir(parents=True, exist_ok=True)
-        receipt_path.write_text(
+        _write_durable(
+            receipt_path,
             json.dumps(receipt, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
         )
     return receipt
 
@@ -1179,15 +1473,20 @@ def validate_envelope_file(
         }
 
     target_schema = schema_path or _DEFAULT_SCHEMA_PATH
-    if target_schema.is_file():
+    try:
+        from jsonschema import Draft202012Validator
+        from jsonschema.exceptions import SchemaError
+    except ImportError:
+        errors.append("schema not checked: install the 'jsonschema' package")
+    else:
         try:
-            from jsonschema import Draft202012Validator
-        except ImportError:
-            schema_validated = False
-        else:
             schema_obj = json.loads(target_schema.read_text(encoding="utf-8"))
+            Draft202012Validator.check_schema(schema_obj)
+        except (OSError, ValueError, SchemaError) as exc:
+            errors.append(f"schema not checked: cannot load {target_schema}: {exc}")
+        else:
             validator = Draft202012Validator(schema_obj)
-            for err in sorted(validator.iter_errors(data), key=lambda e: list(e.path)):
+            for err in sorted(validator.iter_errors(data), key=lambda e: [str(p) for p in e.path]):
                 loc = ".".join(str(p) for p in err.path) or "<root>"
                 errors.append(f"schema[{loc}]: {err.message}")
             schema_validated = True
@@ -1279,24 +1578,31 @@ def validate_envelope_file(
 
     roles = data.get("role_separation")
     if isinstance(roles, dict):
-        req_r = str(roles.get("requester", "")).strip()
-        app_r = str(roles.get("approver", "")).strip()
-        exe_r = str(roles.get("executor", "")).strip()
-        ver_r = str(roles.get("independent_verifier", "")).strip()
-        if not all((req_r, app_r, exe_r, ver_r)):
-            errors.append("role_separation requires four non-empty roles")
-        elif len({req_r, app_r, exe_r, ver_r}) < 4:
+        canon_roles = [
+            _canonical_principal(roles.get("requester")),
+            _canonical_principal(roles.get("approver")),
+            _canonical_principal(roles.get("executor")),
+            _canonical_principal(roles.get("independent_verifier")),
+        ]
+        if any(r is None for r in canon_roles):
+            errors.append("role_separation requires four well-formed ASCII role identifiers")
+        elif len(set(canon_roles)) < 4:
             errors.append(
-                "role_separation requires distinct requester, approver, executor, "
-                "and independent_verifier roles"
+                "role_separation requires four distinct case-insensitive roles "
+                "(requester, approver, executor, independent_verifier)"
             )
     else:
         errors.append("role_separation must be an object")
 
-    computed_hash = compute_policy_hash(data)
-    supplied_hash = data.get("policy_hash")
-    if supplied_hash is not None and supplied_hash != computed_hash:
-        errors.append("supplied policy_hash does not match envelope contents")
+    computed_hash: str | None = None
+    try:
+        computed_hash = PolicyEnvelope.from_dict({**data, "policy_hash": ""}).policy_hash
+    except (KeyError, TypeError, ValueError) as exc:
+        errors.append(f"cannot build PolicyEnvelope: {exc}")
+    else:
+        supplied_hash = data.get("policy_hash")
+        if supplied_hash is not None and supplied_hash != computed_hash:
+            errors.append("supplied policy_hash does not match envelope contents")
 
     return {
         "valid": not errors,
@@ -1314,6 +1620,7 @@ def evaluate_request_files(
     envelope_path: Path,
     request_path: Path,
     approval_path: Path | None = None,
+    approver_keys_path: Path | None = None,
     ledger_path: Path | None = None,
     kill_switch_path: Path | None = None,
     freeze_path: Path | None = None,
@@ -1343,18 +1650,22 @@ def evaluate_request_files(
             raise ValueError("Approval file root must be a JSON object")
         approval_override = loaded_app
 
+    approver_keys: dict[str, bytes] | None = None
+    if approver_keys_path is not None:
+        raw_keys = json.loads(approver_keys_path.read_text(encoding="utf-8"))
+        if not isinstance(raw_keys, dict):
+            raise ValueError("Approver keys file root must be a JSON object")
+        approver_keys = parse_approver_keys_json(raw_keys)
+
     request = ActionRequest.from_dict(req_data, approval_override=approval_override)
-    prior_entries = load_ledger_file(ledger_path) if ledger_path is not None else []
     evaluator = FailClosedAllowanceEvaluator(
         kill_switch_path=kill_switch_path,
         freeze_path=freeze_path,
+        ledger_path=ledger_path,
         loopback_only=not allow_approved_https,
-        initial_ledger=prior_entries,
+        approver_keys=approver_keys,
     )
-    outcome = evaluator.evaluate(envelope, request)
-    if ledger_path is not None:
-        evaluator.write_ledger(ledger_path)
-    return outcome
+    return evaluator.evaluate(envelope, request)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1384,6 +1695,36 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  - {err}")
         return 0 if res["valid"] else 1
 
+    if raw_args and raw_args[0] == "sign-approval":
+        sp = argparse.ArgumentParser(
+            prog="eft-policy-kit sign-approval",
+            description="Sign an ActionRequest approval record with an approver HMAC key.",
+        )
+        sp.add_argument("--request", type=Path, required=True, help="ActionRequest JSON file.")
+        sp.add_argument("--approver-id", required=True, help="Distinct approver principal ID.")
+        sp.add_argument(
+            "--key-hex",
+            required=True,
+            help="Approver HMAC key as hex string (>= 64 hex chars / 32 bytes).",
+        )
+        sp.add_argument("--expires-at", default=None, help="Optional ISO-8601 UTC expiry.")
+        sp.add_argument("--output", type=Path, default=None, help="Optional output JSON path.")
+        sp.add_argument("--json", action="store_true", help="Print JSON output.")
+        sargs = sp.parse_args(raw_args[1:])
+        req_obj = ActionRequest.from_dict(json.loads(sargs.request.read_text(encoding="utf-8")))
+        rec = build_approval_record(
+            approver_id=sargs.approver_id,
+            request=req_obj,
+            signing_key=bytes.fromhex(sargs.key_hex.strip()),
+            expires_at_utc=sargs.expires_at,
+        )
+        rendered = json.dumps(rec, indent=2, sort_keys=True)
+        if sargs.output is not None:
+            _write_durable(sargs.output, rendered + "\n")
+        if sargs.json or sargs.output is None:
+            print(rendered)
+        return 0
+
     if raw_args and raw_args[0] == "evaluate-request":
         ep = argparse.ArgumentParser(
             prog="eft-policy-kit evaluate-request",
@@ -1392,6 +1733,12 @@ def main(argv: list[str] | None = None) -> int:
         ep.add_argument("--envelope", type=Path, required=True, help="Envelope JSON file.")
         ep.add_argument("--request", type=Path, required=True, help="ActionRequest JSON file.")
         ep.add_argument("--approval", type=Path, default=None, help="Optional approval JSON file.")
+        ep.add_argument(
+            "--approver-keys",
+            type=Path,
+            default=None,
+            help="Optional JSON file mapping approver IDs to >=32-byte hex keys.",
+        )
         ep.add_argument("--ledger", type=Path, default=None, help="Optional JSONL ledger file.")
         ep.add_argument("--kill-switch", type=Path, default=None, help="Optional kill-switch path.")
         ep.add_argument("--freeze", type=Path, default=None, help="Optional freeze artifact path.")
@@ -1408,6 +1755,7 @@ def main(argv: list[str] | None = None) -> int:
                 envelope_path=eargs.envelope,
                 request_path=eargs.request,
                 approval_path=eargs.approval,
+                approver_keys_path=eargs.approver_keys,
                 ledger_path=eargs.ledger,
                 kill_switch_path=eargs.kill_switch,
                 freeze_path=eargs.freeze,
@@ -1425,13 +1773,19 @@ def main(argv: list[str] | None = None) -> int:
     if raw_args and raw_args[0] == "verify-ledger":
         lp = argparse.ArgumentParser(
             prog="eft-policy-kit verify-ledger",
-            description="Verify hash-chain integrity of a JSONL audit ledger.",
+            description="Verify hash-chain and head-anchor integrity of a JSONL audit ledger.",
         )
         lp.add_argument("path", type=Path, help="Path to JSONL ledger file.")
+        lp.add_argument("--expected-length", type=int, default=None, help="Expected entry count.")
+        lp.add_argument("--expected-head-hash", default=None, help="Expected final entry hash.")
         lp.add_argument("--json", action="store_true", help="Print JSON output.")
         largs = lp.parse_args(raw_args[1:])
         try:
-            entries = load_ledger_file(largs.path)
+            entries = load_ledger_file(
+                largs.path,
+                expected_length=largs.expected_length,
+                expected_head_hash=largs.expected_head_hash,
+            )
         except Exception as exc:  # noqa: BLE001
             report: dict[str, Any] = {
                 "all_verified": False,
@@ -1443,12 +1797,16 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"verify-ledger FAILED: {exc}", file=sys.stderr)
             return 1
-        checks = validate_ledger_entries(entries)
+        checks = validate_ledger_entries(
+            entries,
+            expected_length=largs.expected_length,
+            expected_head_hash=largs.expected_head_hash,
+        )
         all_ok = all(c["integrity"] == "verified" for c in checks)
         report = {
             "all_verified": all_ok,
             "entries": len(entries),
-            "head_hash": entries[-1]["entry_hash"] if entries else None,
+            "head_hash": entries[-1]["entry_hash"] if entries else _GENESIS_PREV_HASH,
             "results": checks,
         }
         if largs.json:

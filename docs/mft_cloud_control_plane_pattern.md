@@ -7,7 +7,7 @@ Reference architecture for keeping Managed File Transfer (MFT) and cloud object-
 | Lane | Scope | Example Capabilities | Default Classification |
 | :--- | :--- | :--- | :--- |
 | **Lane 1 — Control-Plane Observability** | Operational metadata and health only; zero file payload reads | MFT REST `GET` transfer/queue/schedule status, error counters, certificate expiry metadata; object-storage bucket/prefix metadata (`List`/`Head`); audit sink health | `conditional` / `explicitly_permitted` *(within allowlisted read-only scope)* |
-| **Lane 2 — Approval-Gated Mutations** | State-changing operations bound to a change ticket and distinct human approver | Retrying a failed transfer job, rotating a host key or TLS certificate, updating a transfer schedule, adjusting a bucket lifecycle rule | `approval_required` *(distinct `approver_id` + matching `request_id`, `policy_hash`, and `decision_hash`)* |
+| **Lane 2 — Approval-Gated Mutations** | State-changing operations bound to a change ticket and distinct human approver | Retrying a failed transfer job, rotating a host key or TLS certificate, updating a transfer schedule, adjusting a bucket lifecycle rule | `approval_required` *(distinct `approver_id` + matching `request_id`, `request_hash`, `policy_hash`, `decision_hash`, and HMAC `signature`)* |
 | **Lane 3 — Data-Plane Payloads** | Raw transferred customer/partner file contents or secret material | Reading partner payload files into prompts or logs, exporting raw objects outside authorized storage boundaries, or bypassing service authentication | **`prohibited`** |
 
 ## 2. Role Separation Across Trust Zones

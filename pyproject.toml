@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eft-policy-automation-kit"
-version = "0.3.0"
+version = "0.4.0"
 description = "Zero-dependency, policy-first fail-closed authorization framework for MFT and cloud object-storage control planes."
 readme = "README.md"
 requires-python = ">=3.10"
