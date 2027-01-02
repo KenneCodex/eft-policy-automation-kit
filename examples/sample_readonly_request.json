@@ -5,7 +5,7 @@
   "ephemeral_instance_id": "eph-sample-001",
   "expires_at_utc": "2099-12-31T23:59:59Z",
   "policy_ref": "ENV-EXAMPLE-MFT-READONLY-001",
-  "policy_hash": "30ce788f96e3cf052533316dd93dc863a1dea2e7d661bbc1dca3f9cb7d6929c5",
+  "policy_hash": "0f6d43f83f28a96865115f9bce51910b17d496e6f36fe6925c963aa934c4cffc",
   "interface_tier": "native_api",
   "operation": "read",
   "destination": "http://127.0.0.1:8080/api/v1/mft/transfers/summary",

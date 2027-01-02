@@ -5,7 +5,7 @@
   "policy_sources": [
     {
       "doc_ref": "docs/mft_cloud_control_plane_pattern.md",
-      "version_or_hash": "v0.3.0"
+      "version_or_hash": "v0.5.0"
     }
   ],
   "role_separation": {
@@ -52,5 +52,12 @@
     "control_plane_only_no_payload_read",
     "non_prod_verified_first"
   ],
-  "policy_hash": "786d91af8564543ae1d28fea255a6413b1f85738294c65e73341852eda4881b4"
+  "allowed_executors": [
+    "mft-change-executor-svc"
+  ],
+  "allowed_approvers": [
+    "cab-approver-bob",
+    "change-advisory-approver-role"
+  ],
+  "policy_hash": "7a9215a7a443b9217ddf100790c946c1641b6f0ae853dce3bb9aaec77a99af4d"
 }

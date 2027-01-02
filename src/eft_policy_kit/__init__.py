@@ -25,10 +25,11 @@ from eft_policy_kit.allowance_evaluator import (
     validate_envelope_file,
     validate_ledger_entries,
     validate_receipt_dict,
+    validate_request_file,
     wrap_untrusted_evidence,
 )
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "ALLOWANCE_CLASSES",
@@ -56,5 +57,6 @@ __all__ = [
     "validate_envelope_file",
     "validate_ledger_entries",
     "validate_receipt_dict",
+    "validate_request_file",
     "wrap_untrusted_evidence",
 ]

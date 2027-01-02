@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/eft-policy-automation-kit/schemas/action_request.schema.json",
+  "title": "Policy-First Control-Plane ActionRequest v0.5",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "request_id",
+    "requester_id",
+    "executor_id",
+    "ephemeral_instance_id",
+    "expires_at_utc",
+    "policy_ref",
+    "policy_hash",
+    "interface_tier",
+    "operation",
+    "destination",
+    "data_classification",
+    "environment"
+  ],
+  "properties": {
+    "request_id": {"type": "string", "minLength": 1},
+    "requester_id": {"$ref": "#/$defs/principal_id"},
+    "executor_id": {"$ref": "#/$defs/principal_id"},
+    "ephemeral_instance_id": {"type": "string", "minLength": 1},
+    "expires_at_utc": {"type": "string", "minLength": 1},
+    "policy_ref": {"type": "string", "minLength": 1},
+    "policy_hash": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "interface_tier": {
+      "type": "string",
+      "enum": ["native_api", "workflow_orchestration", "approved_ui_connector"]
+    },
+    "operation": {"type": "string", "minLength": 1},
+    "destination": {"type": "string", "minLength": 1},
+    "data_classification": {"type": "string", "minLength": 1},
+    "environment": {"type": "string", "minLength": 1},
+    "preconditions_met": {
+      "type": "object",
+      "additionalProperties": {"type": "boolean"}
+    },
+    "approval_record": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": [
+        "approver_id",
+        "policy_hash",
+        "request_id",
+        "request_hash",
+        "approved",
+        "decided_at_utc",
+        "decision_hash",
+        "signature"
+      ],
+      "properties": {
+        "approver_id": {"$ref": "#/$defs/principal_id"},
+        "policy_hash": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "request_id": {"type": "string", "minLength": 1},
+        "request_hash": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "approved": {"type": "boolean"},
+        "decided_at_utc": {"type": "string", "minLength": 1},
+        "expires_at_utc": {"type": "string", "minLength": 1},
+        "decision_hash": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "signature": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+      }
+    }
+  },
+  "$defs": {
+    "principal_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._@:/\\\\+-]*$"
+    }
+  }
+}

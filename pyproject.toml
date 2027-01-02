@@ -4,11 +4,40 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eft-policy-automation-kit"
-version = "0.4.0"
+version = "0.5.0"
 description = "Zero-dependency, policy-first fail-closed authorization framework for MFT and cloud object-storage control planes."
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
+keywords = [
+  "policy-as-code",
+  "zero-trust",
+  "fail-closed",
+  "mft",
+  "control-plane",
+  "audit-ledger",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Intended Audience :: System Administrators",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Security",
+  "Topic :: System :: Systems Administration",
+  "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/KenneCodex/eft-policy-automation-kit"
+Repository = "https://github.com/KenneCodex/eft-policy-automation-kit"
+Issues = "https://github.com/KenneCodex/eft-policy-automation-kit/issues"
+Changelog = "https://github.com/KenneCodex/eft-policy-automation-kit/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = ["ruff", "pytest", "jsonschema>=4.0"]
@@ -19,6 +48,9 @@ eft-policy-kit = "eft_policy_kit.allowance_evaluator:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["eft_policy_kit*"]
+
+[tool.setuptools.package-data]
+eft_policy_kit = ["py.typed"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src", "."]

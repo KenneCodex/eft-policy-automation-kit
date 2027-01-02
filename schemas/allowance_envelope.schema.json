@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://example.invalid/eft-policy-automation-kit/schemas/allowance_envelope.schema.json",
-  "title": "Policy-First Automation Allowance Envelope v0.3",
+  "title": "Policy-First Automation Allowance Envelope v0.5",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -48,10 +48,10 @@
       "additionalProperties": false,
       "required": ["requester", "approver", "executor", "independent_verifier"],
       "properties": {
-        "requester": {"type": "string", "minLength": 1},
-        "approver": {"type": "string", "minLength": 1},
-        "executor": {"type": "string", "minLength": 1},
-        "independent_verifier": {"type": "string", "minLength": 1}
+        "requester": {"$ref": "#/$defs/principal_id"},
+        "approver": {"$ref": "#/$defs/principal_id"},
+        "executor": {"$ref": "#/$defs/principal_id"},
+        "independent_verifier": {"$ref": "#/$defs/principal_id"}
       }
     },
     "emergency_stop": {
@@ -135,6 +135,18 @@
       "uniqueItems": true,
       "items": {"type": "string", "minLength": 1}
     },
+    "allowed_executors": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/principal_id"}
+    },
+    "allowed_approvers": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/principal_id"}
+    },
     "required_preconditions": {
       "type": "array",
       "uniqueItems": true,
@@ -146,6 +158,10 @@
     }
   },
   "$defs": {
+    "principal_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._@:/\\\\+-]*$"
+    },
     "allowance_class": {
       "type": "string",
       "enum": [

@@ -1,4 +1,4 @@
-"""Deterministic unit, cryptographic, durability, CLI, and sanitizer tests."""
+"""Deterministic unit, cryptographic, URL/timestamp, durability, CLI, and sanitizer tests."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ from eft_policy_kit import (
     validate_envelope_file,
     validate_ledger_entries,
     validate_receipt_dict,
+    validate_request_file,
     wrap_untrusted_evidence,
 )
 from eft_policy_kit.allowance_evaluator import main as cli_main
@@ -39,7 +40,9 @@ from tools.sanitize_check import decode_bytes, load_extra_terms, scan_repo, scan
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_DEST = "http://127.0.0.1:18080/api/v1/mft/transfers/summary"
 _KEY = b"k" * 32
-_APPROVER_KEYS = {name: _KEY for name in ("independent-approver", "req-user", "exec-svc")}
+_APPROVER_KEYS = {
+    name: _KEY for name in ("independent-approver", "other-team-approver", "req-user", "exec-svc")
+}
 
 
 def _future_iso(minutes: int = 10) -> str:
@@ -72,6 +75,8 @@ def _make_env(
     allowed_data_classifications: Any = ("synthetic", "control_plane_metadata"),
     required_preconditions: Any = (),
     allowed_destinations: Any = (_DEFAULT_DEST,),
+    allowed_executors: Any = None,
+    allowed_approvers: Any = None,
     policy_hash: str = "",
 ) -> PolicyEnvelope:
     return PolicyEnvelope(
@@ -84,6 +89,8 @@ def _make_env(
         allowed_data_classifications=allowed_data_classifications,
         required_preconditions=required_preconditions,
         allowed_destinations=allowed_destinations,
+        allowed_executors=allowed_executors,
+        allowed_approvers=allowed_approvers,
         policy_hash=policy_hash,
     )
 
@@ -100,6 +107,7 @@ def _make_request(
     destination: str = _DEFAULT_DEST,
     data_classification: str = "synthetic",
     environment: str = "synthetic_lab",
+    expires_at_utc: str | None = None,
     preconditions_met: dict[str, Any] | None = None,
     approval_record: dict[str, Any] | None = None,
 ) -> ActionRequest:
@@ -108,7 +116,7 @@ def _make_request(
         requester_id=requester_id,
         executor_id=executor_id,
         ephemeral_instance_id="eph-001",
-        expires_at_utc=_future_iso(),
+        expires_at_utc=expires_at_utc if expires_at_utc is not None else _future_iso(),
         policy_ref=policy_ref if policy_ref is not None else env.envelope_id,
         policy_hash=env.policy_hash,
         interface_tier=interface_tier,
@@ -215,6 +223,117 @@ def test_t3_prohibited_conflict_unlisted_tier_and_data_plane_hard_deny() -> None
 
 
 @pytest.mark.parametrize(
+    "bad_url",
+    [
+        "file://localhost/etc/passwd",
+        "ftp://127.0.0.1:21/transfers",
+        "gopher://127.0.0.1:6379/_INFO",
+        "127.0.0.1:18080/api/v1/mft/transfers/summary",
+        "http://user:" + "pass@127.0.0.1:18080/api/v1/mft/transfers/summary",
+        "http://127.0.0.1:18080/api/v1/mft/transfers/summary#frag",
+        "http://127.0.0.1:99999/api/v1/mft/transfers/summary",
+        "http://127.0.0.1:18080/api/v1/mft/transfers/summary ",
+    ],
+)
+def test_non_http_userinfo_fragment_and_schemeless_urls_rejected(bad_url: str) -> None:
+    env = _make_env("ENV-BAD-URL", allowed_destinations=(bad_url,))
+    res = FailClosedAllowanceEvaluator().evaluate(
+        env, _make_request(env, request_id="bad-url-1", destination=bad_url)
+    )
+    assert res["decision"] == "DENY"
+    assert res["reason"] == "IDENTITY_OR_POLICY_INVALID"
+
+
+@pytest.mark.parametrize(
+    "bad_ts",
+    [
+        "2099-05-01T12:00:00",
+        "2099-05-01",
+        "not-a-timestamp",
+        "",
+    ],
+)
+def test_naive_and_date_only_timestamps_rejected(bad_ts: str) -> None:
+    evaluator, env = _approval_case()
+    res = evaluator.evaluate(
+        env,
+        _make_request(
+            env,
+            request_id="naive-req",
+            operation="retry_transfer",
+            expires_at_utc=bad_ts,
+        ),
+    )
+    assert res["decision"] == "DENY"
+    assert res["reason"] == "IDENTITY_OR_POLICY_INVALID"
+
+    req_ok = _make_request(env, request_id="naive-appr", operation="retry_transfer")
+    bad_appr = _approve(req_ok, expires_at_utc=bad_ts)
+    res_appr = evaluator.evaluate(env, bad_appr)
+    _assert_approval_denied(res_appr, "expires_at_utc")
+
+
+@pytest.mark.parametrize(
+    ("field_name", "bad_value"),
+    [
+        ("requester_id", None),
+        ("request_id", None),
+        ("executor_id", 123),
+        ("operation", True),
+        ("preconditions_met", ["not-a-dict"]),
+    ],
+)
+def test_action_request_rejects_null_and_non_string_coercion(
+    tmp_path: Path,
+    field_name: str,
+    bad_value: Any,
+) -> None:
+    sample = json.loads(
+        (_REPO_ROOT / "examples" / "sample_readonly_request.json").read_text(encoding="utf-8")
+    )
+    sample[field_name] = bad_value
+    with pytest.raises((TypeError, ValueError)):
+        ActionRequest.from_dict(sample)
+
+    bad_req_path = tmp_path / "bad_req.json"
+    bad_req_path.write_text(json.dumps(sample), encoding="utf-8")
+    check = validate_request_file(bad_req_path)
+    assert check["valid"] is False
+    assert check["schema_validated"] is True
+
+
+def test_allowed_executors_and_allowed_approvers_enforced() -> None:
+    evaluator, env = _approval_case(
+        allowed_executors=("exec-svc",),
+        allowed_approvers=("independent-approver",),
+    )
+
+    # Wrong executor denied
+    wrong_exec = _approve(
+        _make_request(
+            env,
+            request_id="exec-bad",
+            executor_id="other-exec",
+            operation="retry_transfer",
+        )
+    )
+    res_exec = evaluator.evaluate(env, wrong_exec)
+    assert res_exec["decision"] == "DENY"
+    assert res_exec["reason"] == "SCOPE_NOT_ALLOWLISTED"
+
+    # Registered approver from another team (not in allowed_approvers) denied
+    wrong_appr = _approve(
+        _make_request(env, request_id="appr-bad", operation="retry_transfer"),
+        approver_id="other-team-approver",
+    )
+    _assert_approval_denied(evaluator.evaluate(env, wrong_appr), "allowed_approvers")
+
+    # Authorized executor + authorized approver allowed
+    good = _approve(_make_request(env, request_id="both-ok", operation="retry_transfer"))
+    assert evaluator.evaluate(env, good)["decision"] == "ALLOW"
+
+
+@pytest.mark.parametrize(
     "change",
     [
         {"operation": "delete_bucket"},
@@ -312,6 +431,29 @@ def test_approved_internal_https_mode_vs_loopback_lock() -> None:
             ),
         )["decision"]
         == "ALLOW"
+    )
+
+    # Userinfo in https URL is still rejected even in APPROVED_INTERNAL mode
+    userinfo_https = (
+        "https://token:" + "secret@mft-control.example.invalid/api/v1/mft/transfers/summary"
+    )
+    env_userinfo = _make_env(
+        "ENV-APPROVED-USERINFO",
+        status="APPROVED_INTERNAL",
+        allowed_environments=("staging",),
+        allowed_destinations=(userinfo_https,),
+    )
+    assert (
+        internal_eval.evaluate(
+            env_userinfo,
+            _make_request(
+                env_userinfo,
+                request_id="https-userinfo-denied",
+                destination=userinfo_https,
+                environment="staging",
+            ),
+        )["decision"]
+        == "DENY"
     )
 
     env_http = _make_env(
@@ -488,7 +630,9 @@ def test_full_envelope_policy_hash_covers_every_field() -> None:
         assert PolicyEnvelope.from_dict(changed).policy_hash != baseline, key
 
 
-def test_t5_duplicate_request_id_replay_blocked() -> None:
+def test_t5_duplicate_request_id_replay_blocked_and_failed_write_rolls_back(
+    tmp_path: Path,
+) -> None:
     evaluator = FailClosedAllowanceEvaluator()
     env = _make_env("ENV-T5")
     req = _make_request(env, request_id="req-dup-001")
@@ -496,6 +640,15 @@ def test_t5_duplicate_request_id_replay_blocked() -> None:
     second = evaluator.evaluate(env, req)
     assert second["decision"] == "DENY"
     assert second["reason"] == "REPLAY_BLOCKED"
+
+    # If disk write raises OSError, seen_request_ids and ledger must remain untouched
+    bad_ledger = tmp_path / "ledger.jsonl"
+    disk_eval = FailClosedAllowanceEvaluator(ledger_path=bad_ledger)
+    bad_ledger.mkdir()
+    with pytest.raises(OSError):
+        disk_eval.evaluate(env, _make_request(env, request_id="uncommitted-id"))
+    assert "uncommitted-id" not in disk_eval.seen_request_ids
+    assert disk_eval.ledger == []
 
 
 def test_replay_and_ledger_survive_restart_without_burning_pre_gate_rejections(
@@ -638,7 +791,10 @@ def test_suite_receipt_rerun_and_tamper_detection(tmp_path: Path) -> None:
     assert validate_ledger_entries([bad_genesis])[0]["integrity"] == "CHAIN_MISMATCH"
 
 
-def test_cli_evaluate_request_sign_approval_and_verify_ledger(tmp_path: Path) -> None:
+def test_cli_safe_key_inputs_sign_approval_and_verify_ledger(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     ro_env = _REPO_ROOT / "examples" / "eft_readonly_control_plane.envelope.json"
     ro_req = _REPO_ROOT / "examples" / "sample_readonly_request.json"
     ledger_path = tmp_path / "cli_ledger.jsonl"
@@ -668,7 +824,6 @@ def test_cli_evaluate_request_sign_approval_and_verify_ledger(tmp_path: Path) ->
     assert replay_out["reason"] == "REPLAY_BLOCKED"
     assert cli_main(["verify-ledger", str(ledger_path), "--json"]) == 0
 
-    # Test sign-approval + evaluate-request on mutation envelope
     mut_env = _REPO_ROOT / "examples" / "eft_mutation_approval_gated.envelope.json"
     mut_env_data = json.loads(mut_env.read_text(encoding="utf-8"))
     mut_req_path = tmp_path / "mut_req.json"
@@ -699,24 +854,33 @@ def test_cli_evaluate_request_sign_approval_and_verify_ledger(tmp_path: Path) ->
     key_hex = "ab" * 32
     appr_path = tmp_path / "approval.json"
     keys_path = tmp_path / "approver_keys.json"
+    key_file_path = tmp_path / "bob.key"
     keys_path.write_text(json.dumps({"cab-approver-bob": key_hex}), encoding="utf-8")
+    key_file_path.write_text(key_hex + "\n", encoding="utf-8")
+    monkeypatch.setenv("TEST_APPROVER_KEY_HEX", key_hex)
 
-    assert (
-        cli_main(
-            [
-                "sign-approval",
-                "--request",
-                str(mut_req_path),
-                "--approver-id",
-                "cab-approver-bob",
-                "--key-hex",
-                key_hex,
-                "--output",
-                str(appr_path),
-            ]
+    # Verify all 3 non-argv key sources work cleanly
+    for key_flags in (
+        ["--approver-keys", str(keys_path)],
+        ["--key-file", str(key_file_path)],
+        ["--key-env", "TEST_APPROVER_KEY_HEX"],
+    ):
+        assert (
+            cli_main(
+                [
+                    "sign-approval",
+                    "--request",
+                    str(mut_req_path),
+                    "--approver-id",
+                    "cab-approver-bob",
+                    *key_flags,
+                    "--output",
+                    str(appr_path),
+                ]
+            )
+            == 0
         )
-        == 0
-    )
+
     assert (
         cli_main(
             [
@@ -739,7 +903,7 @@ def test_cli_evaluate_request_sign_approval_and_verify_ledger(tmp_path: Path) ->
     assert cli_main(["verify-ledger", str(ledger_path), "--json"]) == 0
 
 
-def test_validate_envelope_examples_and_fail_closed_schema_check(
+def test_validate_envelope_calendar_dates_overlap_and_fail_closed_schema(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -767,8 +931,20 @@ def test_validate_envelope_examples_and_fail_closed_schema_check(
         assert res["blocking_dimensions"] == []
         Draft202012Validator(schema).validate(json.loads(env_path.read_text(encoding="utf-8")))
 
-    # Fail closed if schema file is missing/corrupt or jsonschema is unavailable
+    # Invalid calendar date ("2027-02-30") and overlapping allowed_executors/allowed_approvers fail
     ro_env = _REPO_ROOT / "examples" / "eft_readonly_control_plane.envelope.json"
+    bad_obj = json.loads(ro_env.read_text(encoding="utf-8"))
+    bad_obj.pop("policy_hash", None)
+    bad_obj["review_date_utc"] = "2027-02-30"
+    bad_obj["allowed_executors"] = ["shared-principal"]
+    bad_obj["allowed_approvers"] = ["Shared-Principal"]
+    bad_env_file = tmp_path / "bad_date_overlap.json"
+    bad_env_file.write_text(json.dumps(bad_obj), encoding="utf-8")
+    bad_check = validate_envelope_file(bad_env_file)
+    assert bad_check["valid"] is False
+    assert any("review_date_utc" in e for e in bad_check["errors"])
+    assert any("overlap" in e for e in bad_check["errors"])
+
     bad_schema = tmp_path / "bad_schema.json"
     bad_schema.write_text("{", encoding="utf-8")
     for sp in (tmp_path / "missing.json", bad_schema):
@@ -781,7 +957,9 @@ def test_validate_envelope_examples_and_fail_closed_schema_check(
     assert "jsonschema" in res_no_pkg["errors"][0]
 
 
-def test_sanitize_scanner_pat_variants_webhooks_and_zero_false_positives(tmp_path: Path) -> None:
+def test_sanitize_scanner_expanded_tokens_ipv6_jwt_azure_and_zero_false_positives(
+    tmp_path: Path,
+) -> None:
     body = "A1b2C3d4E5f6G7h8J9k0"
     for parts in (
         ("github", "_pat_"),
@@ -789,6 +967,9 @@ def test_sanitize_scanner_pat_variants_webhooks_and_zero_false_positives(tmp_pat
         ("gh", "u_"),
         ("gh", "r_"),
         ("gl", "pat-"),
+        ("py", "pi-"),
+        ("np", "m_"),
+        ("h", "f_"),
         ("sk", "-"),
         ("sk", "-proj-"),
         ("sk", "-ant-api03-"),
@@ -799,8 +980,22 @@ def test_sanitize_scanner_pat_variants_webhooks_and_zero_false_positives(tmp_pat
 
     assert any("secret_prefix" in f for f in scan_text("AK" + "IA" + "ABCDEFGH12345678"))
     assert any("local_user_path" in f for f in scan_text("D:" + "\\\\Users\\\\someone"))
+    ula_ip = ":".join(["fd12", "3456", "789a", "", "1"])
+    ll_ip = ":".join(["fe80", "", "1ff", "fe23", "4567"])
+    assert any("ipv6_private_or_link_local" in f for f in scan_text(f"host {ula_ip}"))
+    assert any("ipv6_private_or_link_local" in f for f in scan_text(f"host {ll_ip}"))
+    azure_line = "".join(["Account", "Key"]) + "=" + "A1b2C3d4E5f6G7h8I9j0=="
+    jwt_line = ".".join(
+        [
+            "".join(["ey", "J"]) + "hbGciOiJIUzI1NiJ9",
+            "".join(["ey", "J"]) + "zdWIiOiIxMjM0NTY3ODkwIn0",
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+        ]
+    )
     slack_hook = "https://hooks." + "slack.com/services/T12345678/B12345678/" + "a" * 24
     embedded_cred = "https://svc_user:" + "s3cr3tPass" + "@git.example.org/repo.git"
+    assert any("azure_connection_secret" in f for f in scan_text(azure_line))
+    assert any("jwt_token" in f for f in scan_text(jwt_line))
     assert any("slack_webhook" in f for f in scan_text(slack_hook))
     assert any("url_embedded_credentials" in f for f in scan_text(embedded_cred))
 
@@ -812,7 +1007,6 @@ def test_sanitize_scanner_pat_variants_webhooks_and_zero_false_positives(tmp_pat
         for f in scan_text("connect to acme-internal-host", extra_terms=extra_terms)
     )
 
-    # Words ending in "sk-" such as "task-" or "risk-proj-" must NOT false-positive
     assert scan_text("task-management-framework risk-proj-assessment-overview") == []
     assert scan_text("http://127.0.0.1:8080/api/v1/mft/transfers/summary") == []
     assert scan_text("12345+example@users.noreply.github.com") == []
@@ -852,9 +1046,26 @@ def test_sanitize_scanner_reads_mostly_non_ascii_files(encoding: str) -> None:
     assert any("rfc1918_192_168" in f for f in scan_text(decode_bytes(data)))
 
 
-def test_sanitize_scanner_finds_deleted_history_and_fails_on_git_error(tmp_path: Path) -> None:
+def test_sanitize_scanner_staged_mode_and_deleted_history(tmp_path: Path) -> None:
     git = _init_git_repo(tmp_path)
-    assert scan_repo(tmp_path, check_commits=True) == []
+    clean_file = tmp_path / "cfg.txt"
+    clean_file.write_text("clean=true\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "init")
+
+    # Stage a secret in index, then overwrite working tree with clean text:
+    # --staged must still catch the staged index blob!
+    private_ip = ".".join(["10", "20", "30", "40"])
+    clean_file.write_text(f"host={private_ip}\n", encoding="utf-8")
+    git("add", "cfg.txt")
+    clean_file.write_text("clean=true\n", encoding="utf-8")
+    assert scan_repo(tmp_path) == []
+    staged_hits = scan_repo(tmp_path, staged_only=True)
+    assert any("<staged> cfg.txt" in f and "rfc1918_10" in f for f in staged_hits)
+
+    # Reset index first, then restore working tree and test full history scan
+    git("reset", "-q")
+    git("checkout", "--", "cfg.txt")
     secret_file = tmp_path / "old notes.txt"
     secret_file.write_text(".".join(["192", "168", "1", "10"]), encoding="utf-8")
     git("add", ".")

@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""Pre-publish sanitization scanner for tracked files and reachable git history.
+"""Pre-publish sanitization scanner for tracked files, staged blobs, and git history.
 
 Fails closed (exit code 1) if any generic sensitive pattern is detected:
-  - RFC1918 private IPs (10/8, 172.16/12, 192.168/16) and APIPA (169.254/16)
+  - RFC1918 private IPs (10/8, 172.16/12, 192.168/16), APIPA (169.254/16),
+    and IPv6 ULA/link-local addresses (fc00::/7, fe80::/10)
   - MAC addresses and AWS 12-digit account ARNs
-  - PEM private key headers, API/PAT token prefixes, Slack webhooks, and
-    URL-embedded credentials
+  - PEM private key headers, API/PAT/package token prefixes, Azure connection
+    keys/SAS tokens, JWT bearer tokens, Slack webhooks, and URL credentials
   - Local OS user paths (any Windows drive letter, macOS, Linux) and personal
     consumer email addresses
   - Optional org/project-specific terms supplied outside the repo via
     --blocklist-file or the SANITIZE_EXTRA_TERMS environment variable
 
-Decodes UTF-8, UTF-16 (with or without BOM), UTF-32, and Latin-1 files so
-non-UTF-8 encodings cannot hide a match. With --check-commits, scans every
-commit, annotated tag, and historical/deleted file blob reachable from any ref.
+Supports --staged for Git pre-commit hook inspection of index blobs, and
+--check-commits to scan every commit, annotated tag, and historical/deleted
+file blob reachable from any ref across UTF-8, UTF-16, UTF-32, and Latin-1.
 """
 
 from __future__ import annotations
@@ -41,6 +42,9 @@ _SECRET_PATTERN = (
             "".join(["sk", "-"])
             + r"(?:(?:proj|svcacct|admin|ant)-[A-Za-z0-9_-]{12,}|[A-Za-z0-9]{12,})",
             "".join(["AI", "za"]) + r"[A-Za-z0-9_-]{16,}",
+            "".join(["py", "pi-"]) + r"[A-Za-z0-9_-]{16,}",
+            "".join(["np", "m_"]) + r"[A-Za-z0-9]{16,}",
+            "".join(["h", "f_"]) + r"[A-Za-z0-9]{16,}",
         )
     )
     + r")"
@@ -50,6 +54,17 @@ _PEM_HEADER = "".join(["-----", "BEGIN "]) + r"[A-Z0-9 ]*" + "".join(["PRIVATE",
 
 _SLACK_WEBHOOK = (
     r"https://hooks\.slack\.com/services/T[A-Z0-9]{6,}/B[A-Z0-9]{6,}/[A-Za-z0-9]{16,}"
+)
+
+_AZURE_SECRET = (
+    r"(?i)\b(?:"
+    + "|".join(("".join(["Account", "Key"]), "".join(["SharedAccess", "Signature"])))
+    + r")\s*=\s*[A-Za-z0-9+/=_&-]{16,}"
+)
+
+_JWT_PATTERN = (
+    r"\b" + "".join(["ey", "J"]) + r"[A-Za-z0-9_-]{10,}\."
+    + "".join(["ey", "J"]) + r"[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"
 )
 
 _GH_PR_PREVIEW_RE = re.compile(
@@ -78,6 +93,10 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"\b169\.254\.\d{1,3}\.\d{1,3}\b"),
     ),
     (
+        "ipv6_private_or_link_local",
+        re.compile(r"(?i)\b(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:]{2,}\b"),
+    ),
+    (
         "mac_address",
         re.compile(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b"),
     ),
@@ -102,6 +121,14 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "secret_prefix",
         re.compile(_SECRET_PATTERN),
+    ),
+    (
+        "azure_connection_secret",
+        re.compile(_AZURE_SECRET),
+    ),
+    (
+        "jwt_token",
+        re.compile(_JWT_PATTERN),
     ),
     (
         "slack_webhook",
@@ -189,6 +216,17 @@ def _git_tracked_files(repo_root: Path) -> list[Path]:
     return [repo_root / p for p in out.split("\0") if p]
 
 
+def _git_staged_blobs(repo_root: Path) -> Iterator[tuple[str, str]]:
+    """Yield `(source, decoded_text)` for every staged index blob (`:<path>`)."""
+    raw_names = _git(
+        repo_root, "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"
+    ).decode("utf-8", errors="replace")
+    rel_paths = [p for p in raw_names.split("\0") if p]
+    for rel in rel_paths:
+        blob = _git(repo_root, "show", f":{rel}")
+        yield f"<staged> {rel}", decode_bytes(blob)
+
+
 def _git_history(repo_root: Path) -> Iterator[tuple[str, str]]:
     """Yield (source, text) for every commit, tag, and blob reachable from any ref."""
     if _git(repo_root, "rev-parse", "--is-shallow-repository").strip() == b"true":
@@ -210,8 +248,6 @@ def _git_history(repo_root: Path) -> Iterator[tuple[str, str]]:
             continue
         text = decode_bytes(stream[start:end])
         if kind == b"commit" and _GH_PR_PREVIEW_RE.match(text):
-            # Ignore only GitHub Actions' ephemeral refs/pull/*/merge preview header;
-            # all parent commits and tree blobs in the PR are still scanned in full.
             continue
         label = name.decode("utf-8", errors="replace") if kind == b"blob" else kind.decode()
         yield f"<history {oid[:10].decode()}> {label}", text
@@ -221,15 +257,20 @@ def scan_repo(
     repo_root: Path,
     *,
     check_commits: bool = False,
+    staged_only: bool = False,
     extra_terms: Sequence[str] = (),
 ) -> list[str]:
     findings: list[str] = []
-    for path in _git_tracked_files(repo_root):
-        if not path.is_file():
-            continue
-        rel = path.relative_to(repo_root).as_posix()
-        content = decode_bytes(path.read_bytes())
-        findings.extend(scan_text(content, source=rel, extra_terms=extra_terms))
+    if staged_only:
+        for source, text in _git_staged_blobs(repo_root):
+            findings.extend(scan_text(text, source=source, extra_terms=extra_terms))
+    else:
+        for path in _git_tracked_files(repo_root):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(repo_root).as_posix()
+            content = decode_bytes(path.read_bytes())
+            findings.extend(scan_text(content, source=rel, extra_terms=extra_terms))
     if check_commits:
         for source, text in _git_history(repo_root):
             findings.extend(scan_text(text, source=source, extra_terms=extra_terms))
@@ -245,6 +286,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Repository root to scan.",
     )
     parser.add_argument(
+        "--staged",
+        action="store_true",
+        help="Scan staged Git index blobs only (suitable for a pre-commit hook).",
+    )
+    parser.add_argument(
         "--check-commits",
         action="store_true",
         help="Also scan all commits, tags, and historical file versions reachable from any ref.",
@@ -258,7 +304,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     extra_terms = load_extra_terms(args.blocklist_file)
-    findings = scan_repo(args.repo, check_commits=args.check_commits, extra_terms=extra_terms)
+    findings = scan_repo(
+        args.repo,
+        check_commits=args.check_commits,
+        staged_only=args.staged,
+        extra_terms=extra_terms,
+    )
     if findings:
         for item in findings:
             print(item, file=sys.stderr)
