@@ -378,17 +378,10 @@ def test_forged_unsigned_or_unregistered_approval_denied() -> None:
     )
     _assert_approval_denied(evaluator.evaluate(env, forged), "signature")
 
-    unsigned_rec = dict(
-        _approve(_make_request(env, request_id="f2", operation="retry_transfer")).approval_record
-        or {}
-    )
+    req_f2 = _make_request(env, request_id="f2", operation="retry_transfer")
+    unsigned_rec = dict(_approve(req_f2).approval_record or {})
     unsigned_rec.pop("signature", None)
-    unsigned = _make_request(
-        env,
-        request_id="f2",
-        operation="retry_transfer",
-        approval_record=unsigned_rec,
-    )
+    unsigned = replace(req_f2, approval_record=unsigned_rec)
     _assert_approval_denied(evaluator.evaluate(env, unsigned), "signature")
 
     stranger = _approve(
